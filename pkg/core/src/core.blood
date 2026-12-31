@@ -61,17 +61,306 @@ pub struct BuildOutput {
     pub series_count: u64,
 }
 
+pub struct SiteLayoutConfig {
+    pub posts_dir: str,
+    pub pages_dir: str,
+    pub output_dir: str,
+}
+
+pub fn read_layout_config(config_toml: str) -> SiteLayoutConfig fails { Error } {
+    let cfg = parse_site_config(config_toml, .None)?
+    SiteLayoutConfig {
+        posts_dir: cfg.posts_dir,
+        pages_dir: cfg.pages_dir,
+        output_dir: cfg.output_dir,
+    }
+}
+
+priv fn sort_source_files(files: Vec<SourceFile>) -> Vec<SourceFile> fails { Error } {
+    let out: Vec<SourceFile> = []
+    for f in files {
+        let norm = normalize_rel_path(f.path, f.path, 0)?
+        out.push(SourceFile { path: norm, bytes: f.bytes.clone() })
+    }
+    out.sort_by { (a: SourceFile, b: SourceFile) -> std.Ordering => std.bytes.cmp(a.path, b.path) }
+    out
+}
+
 pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails { Error } {
     let cfg = parse_site_config(input.config_toml, options.base_url_override)?
-    let _ = cfg.title
-    let _ = options.include_drafts
-    let _ = input.templates.len()
-    let _ = input.static_files.len()
+    let sorted_posts = sort_source_files(input.posts)?
+    let sorted_pages = sort_source_files(input.pages)?
+    let sorted_tpls = sort_source_files(input.templates)?
+    let sorted_static = sort_source_files(input.static_files)?
+
+    let overrides: Vec<TplTemplate> = []
+    for tf in sorted_tpls {
+        if tf.bytes.len() > MAX_TEXT_FILE_BYTES {
+            fail Error { kind: .BudgetExceeded, path: tf.path.clone(), line: 1, message: "template file exceeds 16 MiB limit" }
+        }
+        let raw_tpl = std.text.from_utf8_slice(tf.bytes.view_of()) catch {
+            std.Malformed { .. } => fail Error { kind: .InvalidUtf8, path: tf.path.clone(), line: 1, message: "template file is not valid UTF-8" }
+        }
+        overrides.push(TplTemplate {
+            name: tf.path.clone(),
+            src: strip_bom_and_normalize_lf(raw_tpl),
+        })
+    }
+    let store = TemplateStore { overrides: move overrides }
+
+    let posts: Vec<RenderedPost> = []
+    for pf in sorted_posts {
+        let post = parse_post_file(pf, cfg, store)?
+        if !post.draft || options.include_drafts {
+            posts.push(move post)
+        }
+    }
+    sort_posts_desc(mut posts)
+
+    let pages: Vec<RenderedPage> = []
+    for pgf in sorted_pages {
+        let page = parse_page_file(pgf, cfg, store)?
+        if !page.draft || options.include_drafts {
+            pages.push(move page)
+        }
+    }
+    pages.sort_by { (a: RenderedPage, b: RenderedPage) -> std.Ordering => std.bytes.cmp(a.slug, b.slug) }
+
+    let tags = build_tag_groups(posts)?
+    let series_list = build_series_groups(posts, cfg)?
+    let site_val = site_to_tpl(cfg)
+    let outputs: Vec<OutputEntry> = []
+
+    // Home page (index.html)
+    let all_post_summaries: Vec<TplVal> = []
+    for p in posts {
+        all_post_summaries.push(post_summary_to_tpl(p))
+    }
+    let home_bytes = render_with_base(
+        store,
+        site_val,
+        ViewMeta {
+            view_tpl: "home.html",
+            page_title: cfg.title.clone(),
+            page_description: cfg.description.clone(),
+            canonical_url: "${cfg.base_url}/",
+            og_type: "website",
+            body_class: "view-home",
+        },
+        [TplField { key: "posts", value: .List(move all_post_summaries) }],
+    )?
+    outputs.push(OutputEntry { path: "index.html", source: "generated:home", bytes: move home_bytes })
+
+    // Individual posts
+    let pidx: u64 = 0
+    while pidx < posts.len() {
+        let p = posts[pidx]
+        let p_desc = if p.summary.is_empty() { "${cfg.description}" } else { "${p.summary}" }
+        let p_bytes = render_with_base(
+            store,
+            site_val,
+            ViewMeta {
+                view_tpl: p.template.clone(),
+                page_title: "${p.title} — ${cfg.title}",
+                page_description: move p_desc,
+                canonical_url: p.canonical_url.clone(),
+                og_type: "article",
+                body_class: "view-post",
+            },
+            [TplField { key: "post", value: post_detail_to_tpl(posts, pidx, series_list) }],
+        )?
+        outputs.push(OutputEntry {
+            path: "posts/${p.slug}/index.html",
+            source: p.source_path.clone(),
+            bytes: move p_bytes,
+        })
+        pidx += 1
+    }
+
+    // Standalone pages
+    for pg in pages {
+        let pg_desc = if pg.summary.is_empty() { "${cfg.description}" } else { "${pg.summary}" }
+        let pg_bytes = render_with_base(
+            store,
+            site_val,
+            ViewMeta {
+                view_tpl: pg.template.clone(),
+                page_title: "${pg.title} — ${cfg.title}",
+                page_description: move pg_desc,
+                canonical_url: pg.canonical_url.clone(),
+                og_type: "website",
+                body_class: "view-page",
+            },
+            [TplField { key: "page", value: page_to_tpl(pg) }],
+        )?
+        outputs.push(OutputEntry {
+            path: "${pg.slug}/index.html",
+            source: pg.source_path.clone(),
+            bytes: move pg_bytes,
+        })
+    }
+
+    // Tags index (always emitted)
+    let tags_tpl_list: Vec<TplVal> = []
+    for t in tags {
+        tags_tpl_list.push(TplVal.Obj {
+            fields: [
+                TplField { key: "name", value: .Str(t.name.clone()) },
+                TplField { key: "slug", value: .Str(t.slug.clone()) },
+                TplField { key: "url", value: .Str(t.url.clone()) },
+                TplField { key: "count", value: .Int(t.post_indices.len().to_i64()) },
+            ],
+            dynamic: false,
+        })
+    }
+    let tags_idx_bytes = render_with_base(
+        store,
+        site_val,
+        ViewMeta {
+            view_tpl: "tags.html",
+            page_title: "Tags — ${cfg.title}",
+            page_description: cfg.description.clone(),
+            canonical_url: "${cfg.base_url}/tags/",
+            og_type: "website",
+            body_class: "view-tags",
+        },
+        [TplField { key: "tags", value: .List(move tags_tpl_list) }],
+    )?
+    outputs.push(OutputEntry { path: "tags/index.html", source: "generated:tags", bytes: move tags_idx_bytes })
+
+    // Individual tag pages
+    for t in tags {
+        let t_posts: Vec<TplVal> = []
+        for idx in t.post_indices {
+            t_posts.push(post_summary_to_tpl(posts[idx]))
+        }
+        let tag_obj = TplVal.Obj {
+            fields: [
+                TplField { key: "name", value: .Str(t.name.clone()) },
+                TplField { key: "slug", value: .Str(t.slug.clone()) },
+                TplField { key: "url", value: .Str(t.url.clone()) },
+                TplField { key: "count", value: .Int(t.post_indices.len().to_i64()) },
+            ],
+            dynamic: false,
+        }
+        let t_bytes = render_with_base(
+            store,
+            site_val,
+            ViewMeta {
+                view_tpl: "tag.html",
+                page_title: "#${t.name} — ${cfg.title}",
+                page_description: "${cfg.description}",
+                canonical_url: "${cfg.base_url}/tags/${t.slug}/",
+                og_type: "website",
+                body_class: "view-tag",
+            },
+            [
+                TplField { key: "tag", value: move tag_obj },
+                TplField { key: "posts", value: .List(move t_posts) },
+            ],
+        )?
+        outputs.push(OutputEntry {
+            path: "tags/${t.slug}/index.html",
+            source: "generated:tag:${t.slug}",
+            bytes: move t_bytes,
+        })
+    }
+
+    // Series overview pages
+    for s in series_list {
+        let s_posts: Vec<TplVal> = []
+        let s_refs: Vec<TplVal> = []
+        for idx in s.post_indices {
+            s_posts.push(post_summary_to_tpl(posts[idx]))
+            s_refs.push(post_ref_to_tpl(posts[idx]))
+        }
+        let series_obj = TplVal.Obj {
+            fields: [
+                TplField { key: "name", value: .Str(s.name.clone()) },
+                TplField { key: "slug", value: .Str(s.slug.clone()) },
+                TplField { key: "url", value: .Str(s.url.clone()) },
+                TplField { key: "count", value: .Int(s.post_indices.len().to_i64()) },
+                TplField { key: "posts", value: .List(move s_refs) },
+            ],
+            dynamic: false,
+        }
+        let s_bytes = render_with_base(
+            store,
+            site_val,
+            ViewMeta {
+                view_tpl: "series.html",
+                page_title: "${s.name} — ${cfg.title}",
+                page_description: "${cfg.description}",
+                canonical_url: "${cfg.base_url}/series/${s.slug}/",
+                og_type: "website",
+                body_class: "view-series",
+            },
+            [
+                TplField { key: "series", value: move series_obj },
+                TplField { key: "posts", value: .List(move s_posts) },
+            ],
+        )?
+        outputs.push(OutputEntry {
+            path: "series/${s.slug}/index.html",
+            source: "generated:series:${s.slug}",
+            bytes: move s_bytes,
+        })
+    }
+
+    // 404.html (canonical_url is empty string)
+    let nf_bytes = render_with_base(
+        store,
+        site_val,
+        ViewMeta {
+            view_tpl: "404.html",
+            page_title: "Not Found — ${cfg.title}",
+            page_description: cfg.description.clone(),
+            canonical_url: "",
+            og_type: "website",
+            body_class: "view-404",
+        },
+        [],
+    )?
+    outputs.push(OutputEntry { path: "404.html", source: "generated:404", bytes: move nf_bytes })
+
+    // Feeds & sitemap
+    if cfg.generate_atom {
+        outputs.push(OutputEntry {
+            path: "atom.xml",
+            source: "generated:atom",
+            bytes: emit_atom_xml(cfg, posts),
+        })
+    }
+    if cfg.generate_rss {
+        outputs.push(OutputEntry {
+            path: "rss.xml",
+            source: "generated:rss",
+            bytes: emit_rss_xml(cfg, posts),
+        })
+    }
+    if cfg.generate_sitemap {
+        outputs.push(OutputEntry {
+            path: "sitemap.xml",
+            source: "generated:sitemap",
+            bytes: emit_sitemap_xml(cfg, posts, pages, tags, series_list),
+        })
+    }
+
+    // Verbatim static assets
+    for sf in sorted_static {
+        outputs.push(OutputEntry {
+            path: sf.path.clone(),
+            source: "static:${sf.path}",
+            bytes: sf.bytes.clone(),
+        })
+    }
+
+    let files = finalize_outputs(move outputs)?
     BuildOutput {
-        files: std.OrderedMap.new(),
-        post_count: input.posts.len(),
-        page_count: input.pages.len(),
-        tag_count: 0,
-        series_count: 0,
+        files: move files,
+        post_count: posts.len(),
+        page_count: pages.len(),
+        tag_count: tags.len(),
+        series_count: series_list.len(),
     }
 }

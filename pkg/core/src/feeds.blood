@@ -1,0 +1,223 @@
+namespace blood_simple.core
+
+priv fn effective_feed_count(total: u64, limit: u64) -> u64 {
+    if limit == 0 || limit > total { total } else { limit }
+}
+
+priv fn max_feed_date(posts: Vec<RenderedPost>, count: u64) -> Option<PostDate> {
+    let best: Option<PostDate> = .None
+    let i: u64 = 0
+    while i < count && i < posts.len() {
+        let d = posts[i].updated ?? posts[i].date
+        if best is .Some(prev) {
+            if post_date_cmp(d, prev) == .Greater {
+                best = .Some(d)
+            }
+        } else {
+            best = .Some(d)
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn emit_atom_xml(cfg: SiteConfig, posts: Vec<RenderedPost>) -> Vec<u8> {
+    let count = effective_feed_count(posts.len(), cfg.feed_limit)
+    let updated_str = if max_feed_date(posts, count) is .Some(d) {
+        format_post_date_rfc3339(d)
+    } else {
+        "1970-01-01T00:00:00Z"
+    }
+    let author_name = if cfg.author.trim().is_empty() { cfg.title } else { cfg.author }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n")
+    out.push_str("  <title>")
+    escape_xml_into(cfg.title, mut out)
+    out.push_str("</title>\n")
+    if !cfg.description.is_empty() {
+        out.push_str("  <subtitle>")
+        escape_xml_into(cfg.description, mut out)
+        out.push_str("</subtitle>\n")
+    }
+    out.push_str("  <id>")
+    escape_xml_into("${cfg.base_url}/", mut out)
+    out.push_str("</id>\n")
+    out.push_str("  <link rel=\"self\" href=\"")
+    escape_xml_into("${cfg.base_url}/atom.xml", mut out)
+    out.push_str("\" type=\"application/atom+xml\"/>\n")
+    out.push_str("  <link rel=\"alternate\" href=\"")
+    escape_xml_into("${cfg.base_url}/", mut out)
+    out.push_str("\"/>\n")
+    out.push_str("  <updated>")
+    out.push_str(updated_str)
+    out.push_str("</updated>\n")
+    out.push_str("  <author><name>")
+    escape_xml_into(author_name, mut out)
+    out.push_str("</name></author>\n")
+
+    let i: u64 = 0
+    while i < count {
+        let p = posts[i]
+        let pub_str = format_post_date_rfc3339(p.date)
+        let upd_str = format_post_date_rfc3339(p.updated ?? p.date)
+        let id_str = match p.feed_id {
+            .Permalink(s) => s,
+            .Custom(s) => s,
+        }
+        out.push_str("  <entry>\n")
+        out.push_str("    <title>")
+        escape_xml_into(p.title, mut out)
+        out.push_str("</title>\n")
+        out.push_str("    <link rel=\"alternate\" href=\"")
+        escape_xml_into(p.canonical_url, mut out)
+        out.push_str("\"/>\n")
+        out.push_str("    <id>")
+        escape_xml_into(id_str, mut out)
+        out.push_str("</id>\n")
+        out.push_str("    <published>")
+        out.push_str(pub_str)
+        out.push_str("</published>\n")
+        out.push_str("    <updated>")
+        out.push_str(upd_str)
+        out.push_str("</updated>\n")
+        if !p.summary.is_empty() {
+            out.push_str("    <summary type=\"text\">")
+            escape_xml_into(p.summary, mut out)
+            out.push_str("</summary>\n")
+        }
+        for t in p.tags {
+            out.push_str("    <category term=\"")
+            escape_xml_into(t.slug, mut out)
+            out.push_str("\" label=\"")
+            escape_xml_into(t.name, mut out)
+            out.push_str("\"/>\n")
+        }
+        out.push_str("    <content type=\"html\">")
+        escape_xml_into(p.feed_html, mut out)
+        out.push_str("</content>\n")
+        out.push_str("  </entry>\n")
+        i += 1
+    }
+    out.push_str("</feed>\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn emit_rss_xml(cfg: SiteConfig, posts: Vec<RenderedPost>) -> Vec<u8> {
+    let count = effective_feed_count(posts.len(), cfg.feed_limit)
+    let build_date = if max_feed_date(posts, count) is .Some(d) {
+        format_post_date_rfc822(d)
+    } else {
+        "Thu, 01 Jan 1970 00:00:00 +0000"
+    }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">\n")
+    out.push_str("  <channel>\n")
+    out.push_str("    <title>")
+    escape_xml_into(cfg.title, mut out)
+    out.push_str("</title>\n")
+    out.push_str("    <link>")
+    escape_xml_into("${cfg.base_url}/", mut out)
+    out.push_str("</link>\n")
+    out.push_str("    <description>")
+    escape_xml_into(cfg.description, mut out)
+    out.push_str("</description>\n")
+    out.push_str("    <language>")
+    escape_xml_into(cfg.language, mut out)
+    out.push_str("</language>\n")
+    out.push_str("    <atom:link href=\"")
+    escape_xml_into("${cfg.base_url}/rss.xml", mut out)
+    out.push_str("\" rel=\"self\" type=\"application/rss+xml\"/>\n")
+    out.push_str("    <lastBuildDate>")
+    out.push_str(build_date)
+    out.push_str("</lastBuildDate>\n")
+
+    let i: u64 = 0
+    while i < count {
+        let p = posts[i]
+        out.push_str("    <item>\n")
+        out.push_str("      <title>")
+        escape_xml_into(p.title, mut out)
+        out.push_str("</title>\n")
+        out.push_str("      <link>")
+        escape_xml_into(p.canonical_url, mut out)
+        out.push_str("</link>\n")
+        match p.feed_id {
+            .Permalink(id) => {
+                out.push_str("      <guid isPermaLink=\"true\">")
+                escape_xml_into(id, mut out)
+                out.push_str("</guid>\n")
+            }
+            .Custom(id) => {
+                out.push_str("      <guid isPermaLink=\"false\">")
+                escape_xml_into(id, mut out)
+                out.push_str("</guid>\n")
+            }
+        }
+        out.push_str("      <pubDate>")
+        out.push_str(format_post_date_rfc822(p.date))
+        out.push_str("</pubDate>\n")
+        out.push_str("      <description>")
+        escape_xml_into(p.summary, mut out)
+        out.push_str("</description>\n")
+        out.push_str("      <content:encoded><![CDATA[")
+        encode_cdata_into(p.feed_html, mut out)
+        out.push_str("]]></content:encoded>\n")
+        out.push_str("    </item>\n")
+        i += 1
+    }
+    out.push_str("  </channel>\n")
+    out.push_str("</rss>\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct SitemapUrl {
+    loc: str,
+    lastmod: Option<str>,
+}
+
+priv fn emit_sitemap_xml(
+    cfg: SiteConfig,
+    posts: Vec<RenderedPost>,
+    pages: Vec<RenderedPage>,
+    tags: Vec<TagGroup>,
+    series_list: Vec<SeriesGroup>,
+) -> Vec<u8> {
+    let urls: Vec<SitemapUrl> = [
+        SitemapUrl { loc: "${cfg.base_url}/", lastmod: .None },
+        SitemapUrl { loc: "${cfg.base_url}/tags/", lastmod: .None },
+    ]
+    for p in posts {
+        let lm = format_post_date_ymd(p.updated ?? p.date)
+        urls.push(SitemapUrl { loc: p.canonical_url.clone(), lastmod: .Some(move lm) })
+    }
+    for pg in pages {
+        urls.push(SitemapUrl { loc: pg.canonical_url.clone(), lastmod: .None })
+    }
+    for t in tags {
+        urls.push(SitemapUrl { loc: "${cfg.base_url}/tags/${t.slug}/", lastmod: .None })
+    }
+    for s in series_list {
+        urls.push(SitemapUrl { loc: "${cfg.base_url}/series/${s.slug}/", lastmod: .None })
+    }
+    urls.sort_by { (a: SitemapUrl, b: SitemapUrl) -> std.Ordering => std.bytes.cmp(a.loc, b.loc) }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    for u in urls {
+        out.push_str("  <url>\n")
+        out.push_str("    <loc>")
+        escape_xml_into(u.loc, mut out)
+        out.push_str("</loc>\n")
+        if u.lastmod is .Some(lm) {
+            out.push_str("    <lastmod>")
+            out.push_str(lm)
+            out.push_str("</lastmod>\n")
+        }
+        out.push_str("  </url>\n")
+    }
+    out.push_str("</urlset>\n")
+    std.bytes.Bytes.into_vec(move out)
+}

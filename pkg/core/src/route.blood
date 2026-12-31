@@ -1,0 +1,789 @@
+namespace blood_simple.core
+
+priv enum FeedId {
+    Permalink(str),
+    Custom(str),
+}
+
+priv struct TagRef {
+    name: str,
+    slug: str,
+    url: str,
+}
+
+priv struct RenderedPost {
+    source_path: str,
+    title: str,
+    slug: str,
+    url: str,
+    canonical_url: str,
+    date: PostDate,
+    updated: Option<PostDate>,
+    summary: str,
+    html: str,
+    feed_html: str,
+    toc: Vec<TocEntry>,
+    words: u64,
+    reading_minutes: u64,
+    draft: bool,
+    tags: Vec<TagRef>,
+    series_name: Option<str>,
+    series_slug: Option<str>,
+    series_order: Option<u64>,
+    feed_id: FeedId,
+    template: str,
+    extra: Vec<ExtraEntry>,
+}
+
+priv struct RenderedPage {
+    source_path: str,
+    title: str,
+    slug: str,
+    url: str,
+    canonical_url: str,
+    summary: str,
+    html: str,
+    toc: Vec<TocEntry>,
+    draft: bool,
+    template: str,
+    extra: Vec<ExtraEntry>,
+}
+
+priv struct TagGroup {
+    name: str,
+    slug: str,
+    url: str,
+    post_indices: Vec<u64>,
+}
+
+priv struct SeriesGroup {
+    name: str,
+    slug: str,
+    url: str,
+    post_indices: Vec<u64>,
+}
+
+priv struct OutputEntry {
+    path: str,
+    source: str,
+    bytes: Vec<u8>,
+}
+
+priv fn is_reserved_page_slug(slug: str) -> bool {
+    slug == "posts"
+        || slug == "tags"
+        || slug == "series"
+        || slug == "index"
+        || slug == "404"
+        || slug == "atom.xml"
+        || slug == "rss.xml"
+        || slug == "sitemap.xml"
+}
+
+priv fn path_basename(p: str) -> str {
+    let b: [u8] = p
+    let i = b.len()
+    while i > 0 {
+        if b[i - 1] == 47 {
+            return std.text.from_utf8_lossy(b[i..b.len()])
+        }
+        i -= 1
+    }
+    p.clone()
+}
+
+priv fn strip_md_ext(name: str) -> str {
+    if name.ends_with(".md") && name.len() >= 3 {
+        let b: [u8] = name
+        std.text.from_utf8_lossy(b[0..b.len() - 3])
+    } else {
+        name.clone()
+    }
+}
+
+priv fn parse_filename_date_and_slug(rel_path: str) -> (Option<PostDate>, str) {
+    let base = strip_md_ext(path_basename(rel_path))
+    let b: [u8] = base
+    if b.len() > 11 && b[4] == 45 && b[7] == 45 && b[10] == 45 {
+        let prefix = std.text.from_utf8_lossy(b[0..10])
+        let parsed = try std.time.parse_date(prefix)
+        if parsed is .Ok(d) {
+            let rest = std.text.from_utf8_lossy(b[11..b.len()])
+            return (.Some(.DateOnly(d)), slugify(rest))
+        }
+    }
+    (.None, slugify(base))
+}
+
+priv fn expect_fm_str(val: TomlValue, path: str, line: u64, field: str) -> str fails { Error } {
+    match val {
+        .Str(s) => s.clone(),
+        _ => fail Error { kind: .Frontmatter, path: path.clone(), line, message: "frontmatter field '$field' must be a string" },
+    }
+}
+
+priv fn expect_fm_bool(val: TomlValue, path: str, line: u64, field: str) -> bool fails { Error } {
+    match val {
+        .Bool(v) => v,
+        _ => fail Error { kind: .Frontmatter, path: path.clone(), line, message: "frontmatter field '$field' must be a boolean" },
+    }
+}
+
+priv fn expect_fm_date(val: TomlValue, path: str, line: u64, field: str) -> PostDate fails { Error } {
+    match val {
+        .Date(d) => d,
+        _ => fail Error { kind: .Frontmatter, path: path.clone(), line, message: "frontmatter field '$field' must be an unquoted TOML date or RFC 3339 timestamp" },
+    }
+}
+
+priv fn parse_post_file(
+    sf: SourceFile,
+    cfg: SiteConfig,
+    store: TemplateStore,
+) -> RenderedPost fails { Error } {
+    let raw = std.text.from_utf8_slice(sf.bytes.view_of()) catch {
+        std.Malformed { .. } => fail Error {
+            kind: .InvalidUtf8,
+            path: sf.path.clone(),
+            line: 1,
+            message: "post file is not valid UTF-8",
+        }
+    }
+    let sp = split_frontmatter(raw, sf.path)?
+    let doc = parse_toml_doc(sp.toml_src, sf.path, 2)?
+    let fn_info = parse_filename_date_and_slug(sf.path)
+
+    let title: Option<str> = .None
+    let date: Option<PostDate> = fn_info.0
+    let updated: Option<PostDate> = .None
+    let slug_override: Option<str> = .None
+    let summary_override: Option<str> = .None
+    let raw_tags: Vec<str> = []
+    let series_name: Option<str> = .None
+    let series_order: Option<u64> = .None
+    let series_order_line: u64 = 1
+    let draft = false
+    let custom_feed_id: Option<str> = .None
+    let template_name = "post.html"
+
+    for e in doc.root.entries {
+        if e.key == "title" {
+            let v = expect_fm_str(e.value, sf.path, e.line, "title")?
+            if v.trim().is_empty() {
+                fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "title must not be empty" }
+            }
+            title = .Some(move v)
+        } else if e.key == "date" {
+            date = .Some(expect_fm_date(e.value, sf.path, e.line, "date")?)
+        } else if e.key == "updated" {
+            updated = .Some(expect_fm_date(e.value, sf.path, e.line, "updated")?)
+        } else if e.key == "slug" {
+            let v = expect_fm_str(e.value, sf.path, e.line, "slug")?
+            if !is_valid_slug(v) {
+                fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: e.line, message: "invalid slug '$v'" }
+            }
+            slug_override = .Some(move v)
+        } else if e.key == "summary" {
+            summary_override = .Some(expect_fm_str(e.value, sf.path, e.line, "summary")?)
+        } else if e.key == "tags" {
+            match e.value {
+                .Array(items) => {
+                    for it in items {
+                        let ts = expect_fm_str(it, sf.path, e.line, "tags")?
+                        if ts.trim().is_empty() {
+                            fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "tag must not be empty" }
+                        }
+                        raw_tags.push(move ts)
+                    }
+                }
+                _ => fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "tags must be an array of strings" },
+            }
+        } else if e.key == "series" {
+            let v = expect_fm_str(e.value, sf.path, e.line, "series")?
+            if v.trim().is_empty() {
+                fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "series must not be empty" }
+            }
+            series_name = .Some(move v)
+        } else if e.key == "series_order" {
+            match e.value {
+                .Int(n) => {
+                    if n < 1 {
+                        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "series_order must be >= 1" }
+                    }
+                    series_order = .Some(n.to_u64())
+                    series_order_line = e.line
+                }
+                _ => fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "series_order must be a positive integer" },
+            }
+        } else if e.key == "draft" {
+            draft = expect_fm_bool(e.value, sf.path, e.line, "draft")?
+        } else if e.key == "feed_id" {
+            let v = expect_fm_str(e.value, sf.path, e.line, "feed_id")?
+            if v.trim().is_empty() {
+                fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "feed_id must not be empty" }
+            }
+            custom_feed_id = .Some(move v)
+        } else if e.key == "template" {
+            let v = expect_fm_str(e.value, sf.path, e.line, "template")?
+            template_name = validate_frontmatter_template(store, v, sf.path, e.line)?
+        } else {
+            fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "unknown frontmatter key '${e.key}'" }
+        }
+    }
+
+    if !doc.array_tables.is_empty() {
+        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: 2, message: "array-of-tables are not supported in frontmatter" }
+    }
+    let extra: Vec<ExtraEntry> = []
+    for nt in doc.tables {
+        if nt.name == "extra" {
+            extra = parse_extra_table(nt.table, sf.path)?
+        } else {
+            fail Error { kind: .Frontmatter, path: sf.path.clone(), line: nt.line, message: "unknown frontmatter table '[${nt.name}]'" }
+        }
+    }
+
+    let .Some(final_title) = title else {
+        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: 2, message: "missing required frontmatter key 'title'" }
+    }
+    let .Some(final_date) = date else {
+        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: 2, message: "missing required frontmatter key 'date'" }
+    }
+    if series_order.is_some() && series_name.is_none() {
+        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: series_order_line, message: "series_order requires series to be set" }
+    }
+
+    let final_slug = if slug_override is .Some(s) {
+        s
+    } else {
+        if !is_valid_slug(fn_info.1) {
+            fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: 1, message: "cannot derive valid slug from filename '${sf.path}'" }
+        }
+        fn_info.1
+    }
+
+    let series_slug: Option<str> = if series_name is .Some(sn) {
+        let ss = slugify(sn)
+        if !is_valid_slug(ss) {
+            fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: 2, message: "series '$sn' does not produce a valid slug" }
+        }
+        .Some(move ss)
+    } else {
+        .None
+    }
+
+    let tags: Vec<TagRef> = []
+    for rt in raw_tags {
+        let tslug = slugify(rt)
+        if !is_valid_slug(tslug) {
+            fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: 2, message: "tag '$rt' does not produce a valid slug" }
+        }
+        let dup = for existing in tags {
+            if existing.slug == tslug {
+                if existing.name != rt {
+                    fail Error { kind: .RouteCollision, path: sf.path.clone(), line: 2, message: "conflicting tag spellings '${existing.name}' and '$rt' normalize to '$tslug'" }
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            tags.push(TagRef {
+                name: rt.clone(),
+                slug: tslug.clone(),
+                url: "${cfg.base_path}/tags/$tslug/",
+            })
+        }
+    }
+    tags.sort_by { (a: TagRef, b: TagRef) -> std.Ordering => std.bytes.cmp(a.slug, b.slug) }
+
+    let md_opts = MarkdownOptions {
+        allow_raw_html: cfg.allow_raw_html,
+        origin: cfg.origin.clone(),
+        base_url: cfg.base_url.clone(),
+        base_path: cfg.base_path.clone(),
+    }
+    let md = render_markdown(sp.body_md, sf.path, sp.body_start_line, md_opts)?
+    let final_summary = if summary_override is .Some(s) { s } else { md.excerpt }
+    let url = "${cfg.base_path}/posts/$final_slug/"
+    let canonical_url = "${cfg.base_url}/posts/$final_slug/"
+    let feed_id = if custom_feed_id is .Some(fid) {
+        FeedId.Custom(move fid)
+    } else {
+        FeedId.Permalink(canonical_url.clone())
+    }
+
+    RenderedPost {
+        source_path: sf.path.clone(),
+        title: move final_title,
+        slug: move final_slug,
+        url,
+        canonical_url,
+        date: final_date,
+        updated,
+        summary: move final_summary,
+        html: md.html,
+        feed_html: md.feed_html,
+        toc: md.toc,
+        words: md.words,
+        reading_minutes: md.reading_minutes,
+        draft,
+        tags: move tags,
+        series_name,
+        series_slug,
+        series_order,
+        feed_id,
+        template: template_name,
+        extra: move extra,
+    }
+}
+
+priv fn parse_page_file(
+    sf: SourceFile,
+    cfg: SiteConfig,
+    store: TemplateStore,
+) -> RenderedPage fails { Error } {
+    let raw = std.text.from_utf8_slice(sf.bytes.view_of()) catch {
+        std.Malformed { .. } => fail Error {
+            kind: .InvalidUtf8,
+            path: sf.path.clone(),
+            line: 1,
+            message: "page file is not valid UTF-8",
+        }
+    }
+    let sp = split_frontmatter(raw, sf.path)?
+    let doc = parse_toml_doc(sp.toml_src, sf.path, 2)?
+
+    let title: Option<str> = .None
+    let slug_override: Option<str> = .None
+    let summary_override: Option<str> = .None
+    let draft = false
+    let template_name = "page.html"
+
+    for e in doc.root.entries {
+        if e.key == "title" {
+            let v = expect_fm_str(e.value, sf.path, e.line, "title")?
+            if v.trim().is_empty() {
+                fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "title must not be empty" }
+            }
+            title = .Some(move v)
+        } else if e.key == "slug" {
+            let v = expect_fm_str(e.value, sf.path, e.line, "slug")?
+            if !is_valid_slug(v) {
+                fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: e.line, message: "invalid slug '$v'" }
+            }
+            slug_override = .Some(move v)
+        } else if e.key == "summary" {
+            summary_override = .Some(expect_fm_str(e.value, sf.path, e.line, "summary")?)
+        } else if e.key == "draft" {
+            draft = expect_fm_bool(e.value, sf.path, e.line, "draft")?
+        } else if e.key == "template" {
+            let v = expect_fm_str(e.value, sf.path, e.line, "template")?
+            template_name = validate_frontmatter_template(store, v, sf.path, e.line)?
+        } else {
+            fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "unknown frontmatter key '${e.key}'" }
+        }
+    }
+
+    if !doc.array_tables.is_empty() {
+        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: 2, message: "array-of-tables are not supported in frontmatter" }
+    }
+    let extra: Vec<ExtraEntry> = []
+    for nt in doc.tables {
+        if nt.name == "extra" {
+            extra = parse_extra_table(nt.table, sf.path)?
+        } else {
+            fail Error { kind: .Frontmatter, path: sf.path.clone(), line: nt.line, message: "unknown frontmatter table '[${nt.name}]'" }
+        }
+    }
+
+    let .Some(final_title) = title else {
+        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: 2, message: "missing required frontmatter key 'title'" }
+    }
+    let derived_slug = slugify(strip_md_ext(path_basename(sf.path)))
+    let final_slug = if slug_override is .Some(s) {
+        s
+    } else {
+        if !is_valid_slug(derived_slug) {
+            fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: 1, message: "cannot derive valid slug from filename '${sf.path}'" }
+        }
+        derived_slug
+    }
+    if is_reserved_page_slug(final_slug) {
+        fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: 1, message: "page slug '$final_slug' is reserved" }
+    }
+
+    let md_opts = MarkdownOptions {
+        allow_raw_html: cfg.allow_raw_html,
+        origin: cfg.origin.clone(),
+        base_url: cfg.base_url.clone(),
+        base_path: cfg.base_path.clone(),
+    }
+    let md = render_markdown(sp.body_md, sf.path, sp.body_start_line, md_opts)?
+    let final_summary = if summary_override is .Some(s) { s } else { md.excerpt }
+    let url = "${cfg.base_path}/$final_slug/"
+    let canonical_url = "${cfg.base_url}/$final_slug/"
+
+    RenderedPage {
+        source_path: sf.path.clone(),
+        title: move final_title,
+        slug: move final_slug,
+        url,
+        canonical_url,
+        summary: move final_summary,
+        html: md.html,
+        toc: md.toc,
+        draft,
+        template: template_name,
+        extra: move extra,
+    }
+}
+
+priv fn sort_posts_desc(mut posts: Vec<RenderedPost>) {
+    posts.sort_by { (a: RenderedPost, b: RenderedPost) -> std.Ordering =>
+        let dc = post_date_cmp(b.date, a.date)
+        if dc != .Equal {
+            dc
+        } else {
+            std.bytes.cmp(a.slug, b.slug)
+        }
+    }
+}
+
+priv fn build_tag_groups(posts: Vec<RenderedPost>) -> Vec<TagGroup> fails { Error } {
+    let groups: Vec<TagGroup> = []
+    let pidx: u64 = 0
+    while pidx < posts.len() {
+        for t in posts[pidx].tags {
+            let found = false
+            let gidx: u64 = 0
+            while gidx < groups.len() {
+                if groups[gidx].slug == t.slug {
+                    if groups[gidx].name != t.name {
+                        fail Error {
+                            kind: .RouteCollision,
+                            path: posts[pidx].source_path.clone(),
+                            line: 1,
+                            message: "tag '${t.name}' collides with '${groups[gidx].name}' on slug '${t.slug}'",
+                        }
+                    }
+                    groups[gidx].post_indices.push(pidx)
+                    found = true
+                    break
+                }
+                gidx += 1
+            }
+            if !found {
+                groups.push(TagGroup {
+                    name: t.name.clone(),
+                    slug: t.slug.clone(),
+                    url: t.url.clone(),
+                    post_indices: [pidx],
+                })
+            }
+        }
+        pidx += 1
+    }
+    groups.sort_by { (a: TagGroup, b: TagGroup) -> std.Ordering => std.bytes.cmp(a.slug, b.slug) }
+    groups
+}
+
+priv fn build_series_groups(posts: Vec<RenderedPost>, cfg: SiteConfig) -> Vec<SeriesGroup> fails { Error } {
+    let groups: Vec<SeriesGroup> = []
+    let pidx: u64 = 0
+    while pidx < posts.len() {
+        if posts[pidx].series_name is .Some(sname) {
+            if posts[pidx].series_slug is .Some(sslug) {
+                let found = false
+                let gidx: u64 = 0
+                while gidx < groups.len() {
+                    if groups[gidx].slug == sslug {
+                        if groups[gidx].name != sname {
+                            fail Error {
+                                kind: .RouteCollision,
+                                path: posts[pidx].source_path.clone(),
+                                line: 1,
+                                message: "series '$sname' collides with '${groups[gidx].name}' on slug '$sslug'",
+                            }
+                        }
+                        groups[gidx].post_indices.push(pidx)
+                        found = true
+                        break
+                    }
+                    gidx += 1
+                }
+                if !found {
+                    groups.push(SeriesGroup {
+                        name: sname.clone(),
+                        slug: sslug.clone(),
+                        url: "${cfg.base_path}/series/$sslug/",
+                        post_indices: [pidx],
+                    })
+                }
+            }
+        }
+        pidx += 1
+    }
+    let g: u64 = 0
+    while g < groups.len() {
+        groups[g].post_indices.sort_by { (ia: u64, ib: u64) -> std.Ordering =>
+            let oa = posts[ia].series_order ?? std.u64.MAX
+            let ob = posts[ib].series_order ?? std.u64.MAX
+            if oa < ob {
+                .Less
+            } else if oa > ob {
+                .Greater
+            } else {
+                let dc = post_date_cmp(posts[ia].date, posts[ib].date)
+                if dc != .Equal {
+                    dc
+                } else {
+                    std.bytes.cmp(posts[ia].slug, posts[ib].slug)
+                }
+            }
+        }
+        g += 1
+    }
+    groups.sort_by { (a: SeriesGroup, b: SeriesGroup) -> std.Ordering => std.bytes.cmp(a.slug, b.slug) }
+    groups
+}
+
+priv fn finalize_outputs(move entries: Vec<OutputEntry>) -> std.OrderedMap<str, Vec<u8>> fails { Error } {
+    entries.sort_by { (a: OutputEntry, b: OutputEntry) -> std.Ordering =>
+        let pc = std.bytes.cmp(a.path, b.path)
+        if pc != .Equal { pc } else { std.bytes.cmp(a.source, b.source) }
+    }
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        let a = entries[i]
+        let b = entries[i + 1]
+        if a.path == b.path {
+            let s1 = if std.bytes.cmp(a.source, b.source) == .Greater { b.source } else { a.source }
+            let s2 = if std.bytes.cmp(a.source, b.source) == .Greater { a.source } else { b.source }
+            fail Error {
+                kind: .RouteCollision,
+                path: a.path.clone(),
+                line: 0,
+                message: "output path collision between '$s1' and '$s2'",
+            }
+        }
+        if is_dir_prefix(a.path, b.path) {
+            fail Error {
+                kind: .RouteCollision,
+                path: a.path.clone(),
+                line: 0,
+                message: "file-vs-directory output collision: '${a.path}' (${a.source}) conflicts with '${b.path}' (${b.source})",
+            }
+        }
+        i += 1
+    }
+    let map = std.OrderedMap.new<str, Vec<u8>>()
+    for e in move entries {
+        map.insert(move e.path, move e.bytes)
+    }
+    map
+}
+
+priv fn site_to_tpl(cfg: SiteConfig) -> TplVal {
+    let nav_list: Vec<TplVal> = []
+    for n in cfg.nav {
+        nav_list.push(TplVal.Obj {
+            fields: [
+                TplField { key: "label", value: .Str(n.label.clone()) },
+                TplField { key: "href", value: .Str(n.href.clone()) },
+            ],
+            dynamic: false,
+        })
+    }
+    TplVal.Obj {
+        fields: [
+            TplField { key: "title", value: .Str(cfg.title.clone()) },
+            TplField { key: "description", value: .Str(cfg.description.clone()) },
+            TplField { key: "base_url", value: .Str(cfg.base_url.clone()) },
+            TplField { key: "base_path", value: .Str(cfg.base_path.clone()) },
+            TplField { key: "language", value: .Str(cfg.language.clone()) },
+            TplField { key: "author", value: .Str(cfg.author.clone()) },
+            TplField { key: "nav", value: .List(move nav_list) },
+            TplField { key: "has_atom", value: .Bool(cfg.generate_atom) },
+            TplField { key: "has_rss", value: .Bool(cfg.generate_rss) },
+            TplField { key: "has_sitemap", value: .Bool(cfg.generate_sitemap) },
+            TplField { key: "extra", value: extra_to_tpl(cfg.extra) },
+        ],
+        dynamic: false,
+    }
+}
+
+priv fn post_ref_to_tpl(p: RenderedPost) -> TplVal {
+    TplVal.Obj {
+        fields: [
+            TplField { key: "title", value: .Str(p.title.clone()) },
+            TplField { key: "slug", value: .Str(p.slug.clone()) },
+            TplField { key: "url", value: .Str(p.url.clone()) },
+            TplField { key: "date", value: .Str(format_post_date_ymd(p.date)) },
+        ],
+        dynamic: false,
+    }
+}
+
+priv fn toc_to_tpl(toc: Vec<TocEntry>) -> TplVal {
+    let items: Vec<TplVal> = []
+    for t in toc {
+        items.push(TplVal.Obj {
+            fields: [
+                TplField { key: "level", value: .Int(t.level.to_i64()) },
+                TplField { key: "id", value: .Str(t.id.clone()) },
+                TplField { key: "text", value: .Str(t.text.clone()) },
+            ],
+            dynamic: false,
+        })
+    }
+    .List(move items)
+}
+
+priv fn post_summary_fields(p: RenderedPost) -> Vec<TplField> {
+    let tag_vals: Vec<TplVal> = []
+    for t in p.tags {
+        tag_vals.push(TplVal.Obj {
+            fields: [
+                TplField { key: "name", value: .Str(t.name.clone()) },
+                TplField { key: "slug", value: .Str(t.slug.clone()) },
+                TplField { key: "url", value: .Str(t.url.clone()) },
+            ],
+            dynamic: false,
+        })
+    }
+    let upd_val = if p.updated is .Some(u) { TplVal.Str(format_post_date_ymd(u)) } else { TplVal.None }
+    let upd_rfc = if p.updated is .Some(u) { TplVal.Str(format_post_date_rfc3339(u)) } else { TplVal.None }
+    [
+        TplField { key: "title", value: .Str(p.title.clone()) },
+        TplField { key: "slug", value: .Str(p.slug.clone()) },
+        TplField { key: "url", value: .Str(p.url.clone()) },
+        TplField { key: "canonical_url", value: .Str(p.canonical_url.clone()) },
+        TplField { key: "date", value: .Str(format_post_date_ymd(p.date)) },
+        TplField { key: "date_rfc3339", value: .Str(format_post_date_rfc3339(p.date)) },
+        TplField { key: "updated", value: move upd_val },
+        TplField { key: "updated_rfc3339", value: move upd_rfc },
+        TplField { key: "summary", value: .Str(p.summary.clone()) },
+        TplField { key: "words", value: .Int(p.words.to_i64()) },
+        TplField { key: "reading_minutes", value: .Int(p.reading_minutes.to_i64()) },
+        TplField { key: "draft", value: .Bool(p.draft) },
+        TplField { key: "tags", value: .List(move tag_vals) },
+        TplField { key: "extra", value: extra_to_tpl(p.extra) },
+    ]
+}
+
+priv fn post_summary_to_tpl(p: RenderedPost) -> TplVal {
+    TplVal.Obj { fields: post_summary_fields(p), dynamic: false }
+}
+
+priv fn post_detail_to_tpl(
+    posts: Vec<RenderedPost>,
+    idx: u64,
+    series_list: Vec<SeriesGroup>,
+) -> TplVal {
+    let p = posts[idx]
+    let fields = post_summary_fields(p)
+    fields.push(TplField { key: "content_html", value: .Str(p.html.clone()) })
+    fields.push(TplField { key: "toc", value: toc_to_tpl(p.toc) })
+    fields.push(TplField { key: "has_toc", value: .Bool(!p.toc.is_empty()) })
+
+    // posts are sorted descending (newest first): prev_post is older (idx + 1), next_post is newer (idx - 1)
+    let prev_val = if idx + 1 < posts.len() { post_ref_to_tpl(posts[idx + 1]) } else { TplVal.None }
+    let next_val = if idx > 0 { post_ref_to_tpl(posts[idx - 1]) } else { TplVal.None }
+    fields.push(TplField { key: "prev_post", value: move prev_val })
+    fields.push(TplField { key: "next_post", value: move next_val })
+
+    let series_val = TplVal.None
+    if p.series_slug is .Some(sslug) {
+        for sg in series_list {
+            if sg.slug == sslug {
+                let pos_in_series: u64 = 0
+                let sp_refs: Vec<TplVal> = []
+                let k: u64 = 0
+                while k < sg.post_indices.len() {
+                    let pi = sg.post_indices[k]
+                    if pi == idx {
+                        pos_in_series = k
+                    }
+                    sp_refs.push(post_ref_to_tpl(posts[pi]))
+                    k += 1
+                }
+                let s_prev = if pos_in_series > 0 {
+                    post_ref_to_tpl(posts[sg.post_indices[pos_in_series - 1]])
+                } else {
+                    TplVal.None
+                }
+                let s_next = if pos_in_series + 1 < sg.post_indices.len() {
+                    post_ref_to_tpl(posts[sg.post_indices[pos_in_series + 1]])
+                } else {
+                    TplVal.None
+                }
+                series_val = TplVal.Obj {
+                    fields: [
+                        TplField { key: "name", value: .Str(sg.name.clone()) },
+                        TplField { key: "slug", value: .Str(sg.slug.clone()) },
+                        TplField { key: "url", value: .Str(sg.url.clone()) },
+                        TplField { key: "index", value: .Int((pos_in_series + 1).to_i64()) },
+                        TplField { key: "total", value: .Int(sg.post_indices.len().to_i64()) },
+                        TplField { key: "prev", value: move s_prev },
+                        TplField { key: "next", value: move s_next },
+                        TplField { key: "posts", value: .List(move sp_refs) },
+                    ],
+                    dynamic: false,
+                }
+                break
+            }
+        }
+    }
+    fields.push(TplField { key: "series", value: move series_val })
+    TplVal.Obj { fields: move fields, dynamic: false }
+}
+
+priv fn page_to_tpl(pg: RenderedPage) -> TplVal {
+    TplVal.Obj {
+        fields: [
+            TplField { key: "title", value: .Str(pg.title.clone()) },
+            TplField { key: "slug", value: .Str(pg.slug.clone()) },
+            TplField { key: "url", value: .Str(pg.url.clone()) },
+            TplField { key: "canonical_url", value: .Str(pg.canonical_url.clone()) },
+            TplField { key: "summary", value: .Str(pg.summary.clone()) },
+            TplField { key: "content_html", value: .Str(pg.html.clone()) },
+            TplField { key: "toc", value: toc_to_tpl(pg.toc) },
+            TplField { key: "has_toc", value: .Bool(!pg.toc.is_empty()) },
+            TplField { key: "extra", value: extra_to_tpl(pg.extra) },
+        ],
+        dynamic: false,
+    }
+}
+
+priv struct ViewMeta {
+    view_tpl: str,
+    page_title: str,
+    page_description: str,
+    canonical_url: str,
+    og_type: str,
+    body_class: str,
+}
+
+priv fn render_with_base(
+    store: TemplateStore,
+    site_val: TplVal,
+    meta: ViewMeta,
+    view_fields: Vec<TplField>,
+) -> Vec<u8> fails { Error } {
+    let body_fields = view_fields.clone()
+    body_fields.push(TplField { key: "site", value: site_val.clone() })
+    let body_html = render_template(store, meta.view_tpl, body_fields)?
+    let base_fields: Vec<TplField> = [
+        TplField { key: "site", value: site_val.clone() },
+        TplField { key: "content", value: .Str(move body_html) },
+        TplField { key: "page_title", value: .Str(meta.page_title.clone()) },
+        TplField { key: "page_description", value: .Str(meta.page_description.clone()) },
+        TplField { key: "canonical_url", value: .Str(meta.canonical_url.clone()) },
+        TplField { key: "og_type", value: .Str(meta.og_type.clone()) },
+        TplField { key: "body_class", value: .Str(meta.body_class.clone()) },
+    ]
+    let full = render_template(store, "base.html", base_fields)?
+    std.bytes.of_str(full)
+}
