@@ -11,6 +11,12 @@ priv struct TagRef {
     url: str,
 }
 
+priv struct PostSeries {
+    name: str,
+    slug: str,
+    order: Option<u64>,
+}
+
 priv struct RenderedPost {
     source_path: str,
     title: str,
@@ -27,9 +33,7 @@ priv struct RenderedPost {
     reading_minutes: u64,
     draft: bool,
     tags: Vec<TagRef>,
-    series_name: Option<str>,
-    series_slug: Option<str>,
-    series_order: Option<u64>,
+    series: Option<PostSeries>,
     feed_id: FeedId,
     template: str,
     extra: Vec<ExtraEntry>,
@@ -69,7 +73,7 @@ priv struct OutputEntry {
     bytes: Vec<u8>,
 }
 
-priv fn is_reserved_page_slug(slug: str) -> bool {
+pub fn is_reserved_page_slug(slug: str) -> bool {
     slug == "posts"
         || slug == "tags"
         || slug == "series"
@@ -159,9 +163,11 @@ priv fn parse_post_file(
     let slug_override: Option<str> = .None
     let summary_override: Option<str> = .None
     let raw_tags: Vec<str> = []
+    let tags_line: u64 = 2
     let series_name: Option<str> = .None
+    let series_line: u64 = 2
     let series_order: Option<u64> = .None
-    let series_order_line: u64 = 1
+    let series_order_line: u64 = 2
     let draft = false
     let custom_feed_id: Option<str> = .None
     let template_name = "post.html"
@@ -186,6 +192,7 @@ priv fn parse_post_file(
         } else if e.key == "summary" {
             summary_override = .Some(expect_fm_str(e.value, sf.path, e.line, "summary")?)
         } else if e.key == "tags" {
+            tags_line = e.line
             match e.value {
                 .Array(items) => {
                     for it in items {
@@ -204,6 +211,7 @@ priv fn parse_post_file(
                 fail Error { kind: .Frontmatter, path: sf.path.clone(), line: e.line, message: "series must not be empty" }
             }
             series_name = .Some(move v)
+            series_line = e.line
         } else if e.key == "series_order" {
             match e.value {
                 .Int(n) => {
@@ -232,12 +240,12 @@ priv fn parse_post_file(
     }
 
     if !doc.array_tables.is_empty() {
-        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: 2, message: "array-of-tables are not supported in frontmatter" }
+        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: doc.array_tables[0].line, message: "array-of-tables are not supported in frontmatter" }
     }
     let extra: Vec<ExtraEntry> = []
     for nt in doc.tables {
         if nt.name == "extra" {
-            extra = parse_extra_table(nt.table, sf.path)?
+            extra = parse_extra_table(nt.table, sf.path, .Frontmatter)?
         } else {
             fail Error { kind: .Frontmatter, path: sf.path.clone(), line: nt.line, message: "unknown frontmatter table '[${nt.name}]'" }
         }
@@ -262,12 +270,12 @@ priv fn parse_post_file(
         fn_info.1
     }
 
-    let series_slug: Option<str> = if series_name is .Some(sn) {
+    let series: Option<PostSeries> = if series_name is .Some(sn) {
         let ss = slugify(sn)
         if !is_valid_slug(ss) {
-            fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: 2, message: "series '$sn' does not produce a valid slug" }
+            fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: series_line, message: "series '$sn' does not produce a valid slug" }
         }
-        .Some(move ss)
+        .Some(PostSeries { name: move sn, slug: move ss, order: series_order })
     } else {
         .None
     }
@@ -276,12 +284,12 @@ priv fn parse_post_file(
     for rt in raw_tags {
         let tslug = slugify(rt)
         if !is_valid_slug(tslug) {
-            fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: 2, message: "tag '$rt' does not produce a valid slug" }
+            fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: tags_line, message: "tag '$rt' does not produce a valid slug" }
         }
         let dup = for existing in tags {
             if existing.slug == tslug {
                 if existing.name != rt {
-                    fail Error { kind: .RouteCollision, path: sf.path.clone(), line: 2, message: "conflicting tag spellings '${existing.name}' and '$rt' normalize to '$tslug'" }
+                    fail Error { kind: .RouteCollision, path: sf.path.clone(), line: tags_line, message: "conflicting tag spellings '${existing.name}' and '$rt' normalize to '$tslug'" }
                 }
                 break true
             }
@@ -330,9 +338,7 @@ priv fn parse_post_file(
         reading_minutes: md.reading_minutes,
         draft,
         tags: move tags,
-        series_name,
-        series_slug,
-        series_order,
+        series: move series,
         feed_id,
         template: template_name,
         extra: move extra,
@@ -357,6 +363,7 @@ priv fn parse_page_file(
 
     let title: Option<str> = .None
     let slug_override: Option<str> = .None
+    let slug_line: u64 = 1
     let summary_override: Option<str> = .None
     let draft = false
     let template_name = "page.html"
@@ -374,6 +381,7 @@ priv fn parse_page_file(
                 fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: e.line, message: "invalid slug '$v'" }
             }
             slug_override = .Some(move v)
+            slug_line = e.line
         } else if e.key == "summary" {
             summary_override = .Some(expect_fm_str(e.value, sf.path, e.line, "summary")?)
         } else if e.key == "draft" {
@@ -387,12 +395,12 @@ priv fn parse_page_file(
     }
 
     if !doc.array_tables.is_empty() {
-        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: 2, message: "array-of-tables are not supported in frontmatter" }
+        fail Error { kind: .Frontmatter, path: sf.path.clone(), line: doc.array_tables[0].line, message: "array-of-tables are not supported in frontmatter" }
     }
     let extra: Vec<ExtraEntry> = []
     for nt in doc.tables {
         if nt.name == "extra" {
-            extra = parse_extra_table(nt.table, sf.path)?
+            extra = parse_extra_table(nt.table, sf.path, .Frontmatter)?
         } else {
             fail Error { kind: .Frontmatter, path: sf.path.clone(), line: nt.line, message: "unknown frontmatter table '[${nt.name}]'" }
         }
@@ -411,7 +419,7 @@ priv fn parse_page_file(
         derived_slug
     }
     if is_reserved_page_slug(final_slug) {
-        fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: 1, message: "page slug '$final_slug' is reserved" }
+        fail Error { kind: .InvalidSlug, path: sf.path.clone(), line: slug_line, message: "page slug '$final_slug' is reserved" }
     }
 
     let md_opts = MarkdownOptions {
@@ -453,28 +461,23 @@ priv fn sort_posts_desc(mut posts: Vec<RenderedPost>) {
 
 priv fn build_tag_groups(posts: Vec<RenderedPost>) -> Vec<TagGroup> fails { Error } {
     let groups: Vec<TagGroup> = []
+    let slug_to_idx: std.Map<str, u64> = std.Map.new()
     let pidx: u64 = 0
     while pidx < posts.len() {
         for t in posts[pidx].tags {
-            let found = false
-            let gidx: u64 = 0
-            while gidx < groups.len() {
-                if groups[gidx].slug == t.slug {
-                    if groups[gidx].name != t.name {
-                        fail Error {
-                            kind: .RouteCollision,
-                            path: posts[pidx].source_path.clone(),
-                            line: 1,
-                            message: "tag '${t.name}' collides with '${groups[gidx].name}' on slug '${t.slug}'",
-                        }
+            if slug_to_idx.lookup_str(t.slug) is .Some(gidx) {
+                if groups[gidx].name != t.name {
+                    fail Error {
+                        kind: .RouteCollision,
+                        path: posts[pidx].source_path.clone(),
+                        line: 1,
+                        message: "tag '${t.name}' collides with '${groups[gidx].name}' on slug '${t.slug}'",
                     }
-                    groups[gidx].post_indices.push(pidx)
-                    found = true
-                    break
                 }
-                gidx += 1
-            }
-            if !found {
+                groups[gidx].post_indices.push(pidx)
+            } else {
+                let gidx = groups.len()
+                slug_to_idx.put(t.slug.clone(), gidx)
                 groups.push(TagGroup {
                     name: t.name.clone(),
                     slug: t.slug.clone(),
@@ -491,36 +494,29 @@ priv fn build_tag_groups(posts: Vec<RenderedPost>) -> Vec<TagGroup> fails { Erro
 
 priv fn build_series_groups(posts: Vec<RenderedPost>, cfg: SiteConfig) -> Vec<SeriesGroup> fails { Error } {
     let groups: Vec<SeriesGroup> = []
+    let slug_to_idx: std.Map<str, u64> = std.Map.new()
     let pidx: u64 = 0
     while pidx < posts.len() {
-        if posts[pidx].series_name is .Some(sname) {
-            if posts[pidx].series_slug is .Some(sslug) {
-                let found = false
-                let gidx: u64 = 0
-                while gidx < groups.len() {
-                    if groups[gidx].slug == sslug {
-                        if groups[gidx].name != sname {
-                            fail Error {
-                                kind: .RouteCollision,
-                                path: posts[pidx].source_path.clone(),
-                                line: 1,
-                                message: "series '$sname' collides with '${groups[gidx].name}' on slug '$sslug'",
-                            }
-                        }
-                        groups[gidx].post_indices.push(pidx)
-                        found = true
-                        break
+        if posts[pidx].series is .Some(ps) {
+            if slug_to_idx.lookup_str(ps.slug) is .Some(gidx) {
+                if groups[gidx].name != ps.name {
+                    fail Error {
+                        kind: .RouteCollision,
+                        path: posts[pidx].source_path.clone(),
+                        line: 1,
+                        message: "series '${ps.name}' collides with '${groups[gidx].name}' on slug '${ps.slug}'",
                     }
-                    gidx += 1
                 }
-                if !found {
-                    groups.push(SeriesGroup {
-                        name: sname.clone(),
-                        slug: sslug.clone(),
-                        url: "${cfg.base_path}/series/$sslug/",
-                        post_indices: [pidx],
-                    })
-                }
+                groups[gidx].post_indices.push(pidx)
+            } else {
+                let gidx = groups.len()
+                slug_to_idx.put(ps.slug.clone(), gidx)
+                groups.push(SeriesGroup {
+                    name: ps.name.clone(),
+                    slug: ps.slug.clone(),
+                    url: "${cfg.base_path}/series/${ps.slug}/",
+                    post_indices: [pidx],
+                })
             }
         }
         pidx += 1
@@ -528,8 +524,8 @@ priv fn build_series_groups(posts: Vec<RenderedPost>, cfg: SiteConfig) -> Vec<Se
     let g: u64 = 0
     while g < groups.len() {
         groups[g].post_indices.sort_by { (ia: u64, ib: u64) -> std.Ordering =>
-            let oa = posts[ia].series_order ?? std.u64.MAX
-            let ob = posts[ib].series_order ?? std.u64.MAX
+            let oa = if posts[ia].series is .Some(sa) { sa.order ?? std.u64.MAX } else { std.u64.MAX }
+            let ob = if posts[ib].series is .Some(sb) { sb.order ?? std.u64.MAX } else { std.u64.MAX }
             if oa < ob {
                 .Less
             } else if oa > ob {
@@ -554,11 +550,12 @@ priv fn finalize_outputs(move entries: Vec<OutputEntry>) -> std.OrderedMap<str, 
         let pc = std.bytes.cmp(a.path, b.path)
         if pc != .Equal { pc } else { std.bytes.cmp(a.source, b.source) }
     }
+    let path_to_source: std.Map<str, str> = std.Map.with_capacity(entries.len())
     let i: u64 = 0
-    while i + 1 < entries.len() {
-        let a = entries[i]
-        let b = entries[i + 1]
-        if a.path == b.path {
+    while i < entries.len() {
+        if i + 1 < entries.len() && entries[i].path == entries[i + 1].path {
+            let a = entries[i]
+            let b = entries[i + 1]
             let s1 = if std.bytes.cmp(a.source, b.source) == .Greater { b.source } else { a.source }
             let s2 = if std.bytes.cmp(a.source, b.source) == .Greater { a.source } else { b.source }
             fail Error {
@@ -568,15 +565,26 @@ priv fn finalize_outputs(move entries: Vec<OutputEntry>) -> std.OrderedMap<str, 
                 message: "output path collision between '$s1' and '$s2'",
             }
         }
-        if is_dir_prefix(a.path, b.path) {
-            fail Error {
-                kind: .RouteCollision,
-                path: a.path.clone(),
-                line: 0,
-                message: "file-vs-directory output collision: '${a.path}' (${a.source}) conflicts with '${b.path}' (${b.source})",
-            }
-        }
+        path_to_source.put(entries[i].path.clone(), entries[i].source.clone())
         i += 1
+    }
+    for e in entries {
+        let pb: [u8] = e.path
+        let pos: u64 = 0
+        while pos < pb.len() {
+            if pb[pos] == 47 && pos > 0 {
+                if path_to_source.lookup_bytes(pb[0..pos]) is .Some(file_src) {
+                    let prefix_str = std.text.from_utf8_lossy(pb[0..pos])
+                    fail Error {
+                        kind: .RouteCollision,
+                        path: prefix_str.clone(),
+                        line: 0,
+                        message: "file-vs-directory output collision: '$prefix_str' ($file_src) conflicts with '${e.path}' (${e.source})",
+                    }
+                }
+            }
+            pos += 1
+        }
     }
     let map = std.OrderedMap.new<str, Vec<u8>>()
     for e in move entries {
@@ -695,9 +703,9 @@ priv fn post_detail_to_tpl(
     fields.push(TplField { key: "next_post", value: move next_val })
 
     let series_val = TplVal.None
-    if p.series_slug is .Some(sslug) {
+    if p.series is .Some(ps) {
         for sg in series_list {
-            if sg.slug == sslug {
+            if sg.slug == ps.slug {
                 let pos_in_series: u64 = 0
                 let sp_refs: Vec<TplVal> = []
                 let k: u64 = 0
@@ -769,21 +777,20 @@ priv struct ViewMeta {
 priv fn render_with_base(
     store: TemplateStore,
     site_val: TplVal,
-    meta: ViewMeta,
-    view_fields: Vec<TplField>,
+    move meta: ViewMeta,
+    move view_fields: Vec<TplField>,
 ) -> Vec<u8> fails { Error } {
-    let body_fields = view_fields.clone()
-    body_fields.push(TplField { key: "site", value: site_val.clone() })
-    let body_html = render_template(store, meta.view_tpl, body_fields)?
+    view_fields.push(TplField { key: "site", value: site_val.clone() })
+    let body_html = render_template(store, meta.view_tpl, move view_fields)?
     let base_fields: Vec<TplField> = [
         TplField { key: "site", value: site_val.clone() },
         TplField { key: "content", value: .Str(move body_html) },
-        TplField { key: "page_title", value: .Str(meta.page_title.clone()) },
-        TplField { key: "page_description", value: .Str(meta.page_description.clone()) },
-        TplField { key: "canonical_url", value: .Str(meta.canonical_url.clone()) },
-        TplField { key: "og_type", value: .Str(meta.og_type.clone()) },
-        TplField { key: "body_class", value: .Str(meta.body_class.clone()) },
+        TplField { key: "page_title", value: .Str(move meta.page_title) },
+        TplField { key: "page_description", value: .Str(move meta.page_description) },
+        TplField { key: "canonical_url", value: .Str(move meta.canonical_url) },
+        TplField { key: "og_type", value: .Str(move meta.og_type) },
+        TplField { key: "body_class", value: .Str(move meta.body_class) },
     ]
-    let full = render_template(store, "base.html", base_fields)?
+    let full = render_template(store, "base.html", move base_fields)?
     std.bytes.of_str(full)
 }

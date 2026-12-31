@@ -44,8 +44,7 @@ priv fn strip_bom_and_normalize_lf(src: str) -> str {
     }
 }
 
-priv fn escape_html_into(s: str, mut out: std.bytes.Bytes) {
-    let b: [u8] = s
+priv fn escape_html_bytes_into(b: [u8], mut out: std.bytes.Bytes) {
     let seg: u64 = 0
     let i: u64 = 0
     while i < b.len() {
@@ -74,12 +73,9 @@ priv fn escape_html_into(s: str, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn escape_html(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    escape_html_into(s, mut out)
-    std.bytes.Bytes.into_str(move out) catch {
-        std.Malformed { .. } => s.clone()
-    }
+priv fn escape_html_into(s: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = s
+    escape_html_bytes_into(b, mut out)
 }
 
 priv fn is_xml_forbidden_scalar(cp: u32) -> bool {
@@ -106,10 +102,13 @@ priv fn strip_xml_invalid_into(s: str, mut out: std.bytes.Bytes) {
             let dec = std.text.decode_char(s, i)
             let cp: u32 = dec.c
             let step = dec.len
+            if step == 0 {
+                break
+            }
             if !is_xml_forbidden_scalar(cp) && i + step <= b.len() {
                 out.push_bytes(b[i..i + step])
             }
-            i += if step > 0 { step } else { 1 }
+            i += step
         }
     }
 }
@@ -138,19 +137,14 @@ priv fn escape_xml_into(s: str, mut out: std.bytes.Bytes) {
             let dec = std.text.decode_char(s, i)
             let cp: u32 = dec.c
             let step = dec.len
+            if step == 0 {
+                break
+            }
             if !is_xml_forbidden_scalar(cp) && i + step <= b.len() {
                 out.push_bytes(b[i..i + step])
             }
-            i += if step > 0 { step } else { 1 }
+            i += step
         }
-    }
-}
-
-priv fn escape_xml(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    escape_xml_into(s, mut out)
-    std.bytes.Bytes.into_str(move out) catch {
-        std.Malformed { .. } => s.clone()
     }
 }
 
@@ -255,25 +249,24 @@ priv fn ascii_lower_byte(c: u8) -> u8 {
 pub fn slugify(s: str) -> str {
     let b: [u8] = s
     let out = std.bytes.Bytes.with_capacity(b.len())
-    let prev_dash = true
+    let pending_dash = false
+    let emitted = false
     let i: u64 = 0
     while i < b.len() {
         let c = b[i]
         if is_ascii_alnum(c) {
+            if pending_dash && emitted {
+                out.push_byte(45)
+            }
             out.push_byte(ascii_lower_byte(c))
-            prev_dash = false
-        } else if !prev_dash {
-            out.push_byte(45)
-            prev_dash = true
+            pending_dash = false
+            emitted = true
+        } else if emitted {
+            pending_dash = true
         }
         i += 1
     }
-    let view_b = out.view_of()
-    let end = view_b.len()
-    if end > 0 && view_b[end - 1] == 45 {
-        end -= 1
-    }
-    std.text.from_utf8_lossy(view_b[0..end])
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn is_valid_slug(s: str) -> bool {
@@ -363,6 +356,9 @@ priv fn is_safe_link_url(raw: str) -> bool {
     if b.is_empty() || has_ascii_control(b) {
         return false
     }
+    if b[0] == 92 || (b.len() >= 2 && b[0] == 47 && b[1] == 92) {
+        return false
+    }
     if find_scheme_colon(trimmed) is .Some(_) {
         starts_with_ignore_ascii_case(trimmed, "http:")
             || starts_with_ignore_ascii_case(trimmed, "https:")
@@ -376,6 +372,9 @@ priv fn is_safe_image_url(raw: str) -> bool {
     let trimmed = trim_ascii_spaces(raw)
     let b: [u8] = trimmed
     if b.is_empty() || has_ascii_control(b) {
+        return false
+    }
+    if b[0] == 92 || (b.len() >= 2 && b[0] == 47 && b[1] == 92) {
         return false
     }
     if find_scheme_colon(trimmed) is .Some(_) {

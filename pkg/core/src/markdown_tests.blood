@@ -164,3 +164,94 @@ test "markdown renderer never traps on arbitrary utf8" (seed: u64, mut t: std.Ta
         .Err(e) => assert e.kind == .NestingLimit || e.kind == .BudgetExceeded,
     }
 }
+
+test "markdown handles per-length backticks tab lists bold-italic nested links table escapes and entities" {
+    // Unmatched `` must not break later `code`
+    let bt = render_markdown("Unmatched `` here and `valid` here.\n", "bt.md", 1, default_md_opts())?
+    assert bt.html.contains("`` here and <code>valid</code>")
+
+    // Tab after list markers must produce list items, not indented code blocks
+    let tl = render_markdown("-\tfirst\n-\tsecond\n\n1.\tone\n2.\ttwo\n", "tl.md", 1, default_md_opts())?
+    assert tl.html.contains("<li>first</li>")
+    assert tl.html.contains("<li>one</li>")
+    assert !tl.html.contains("<pre><code>")
+
+    // ***bold+italic***, no nested <a>, \\| vs \| in tables, bare http://a, mailto, entity replacement
+    let misc = render_markdown(
+        "***both*** and ___under___ and [https://a.com](https://b.com) and http://a and <mailto:hi@example.com> and &#0; &#xD800; &#x110000;\n\n| K | V |\n| - | - |\n| a \\| b | c \\\\| d |\n",
+        "misc.md",
+        1,
+        default_md_opts(),
+    )?
+    assert misc.html.contains("<strong><em>both</em></strong>")
+    assert misc.html.contains("<strong><em>under</em></strong>")
+    assert misc.html.contains("<a href=\"https://b.com\">https://a.com</a>")
+    assert !misc.html.contains("<a href=\"https://b.com\"><a ")
+    assert misc.html.contains("href=\"http://a\"")
+    assert misc.html.contains("<a href=\"mailto:hi@example.com\">hi@example.com</a>")
+    assert misc.html.contains("\u{FFFD}")
+    assert misc.html.contains("<td>a | b</td>")
+    assert misc.html.contains("<td>c \\</td>")
+}
+
+test "markdown expands footnote-to-footnote refs assigns footnote heading ids and handles inline raw html opt-in" {
+    let md = "Body[^a].\n\n[^a]: See[^b].\n\n    ## Fn Heading\n\n[^b]: Nested[^a].\n"
+    let r = render_markdown(md, "fn.md", 1, default_md_opts())?
+    assert r.html.contains("id=\"fn-a\"")
+    assert r.html.contains("id=\"fn-b\"")
+    assert r.html.contains("href=\"#fnref-a-2\"")
+    assert r.html.contains("<h2 id=\"fn-heading\">Fn Heading</h2>")
+    assert r.toc.is_empty()
+
+    // Inline raw HTML escaped when allow_raw_html=false, preserved when true
+    let inl = "Text <span>hi</span> <!-- c --> <?pi?> <![CDATA[z]]> <!DOCTYPE x>.\n"
+    let r_off = render_markdown(inl, "h.md", 1, default_md_opts())?
+    assert r_off.html.contains("&lt;span&gt;hi&lt;/span&gt;")
+    assert !r_off.html.contains("<span>")
+    let raw_opts = MarkdownOptions {
+        allow_raw_html: true,
+        origin: "https://example.com",
+        base_url: "https://example.com",
+        base_path: "",
+    }
+    let r_on = render_markdown("Text <span>hi</span>.\n", "h.md", 1, raw_opts)?
+    assert r_on.html.contains("<span>hi</span>")
+}
+
+test "markdown excerpt handles multibyte utf8 word boundaries empty fallback and pathological brackets" {
+    // No top-level paragraph -> empty excerpt
+    let only_h = render_markdown("# Heading\n\n- list item\n", "ex.md", 1, default_md_opts())?
+    assert only_h.excerpt == ""
+
+    // Multi-byte UTF-8 truncation at <= 200 scalars on word boundary
+    let long_p = std.bytes.Bytes.new()
+    for _ in 0..45 {
+        long_p.push_str("café ")
+    }
+    let long_md = std.bytes.Bytes.into_str_lossy(move long_p)
+    let r_long = render_markdown(long_md, "mb.md", 1, default_md_opts())?
+    assert !r_long.excerpt.is_empty()
+    assert r_long.excerpt.len() < long_md.len()
+    assert r_long.excerpt.ends_with("café")
+
+    // Pathological nested brackets, unclosed link tails, unclosed comments, and 400 identical headings
+    let patho = std.bytes.Bytes.new()
+    for _ in 0..300 {
+        patho.push_byte(91)
+    }
+    patho.push_str("x")
+    for _ in 0..300 {
+        patho.push_byte(93)
+    }
+    patho.push_str(" ")
+    for _ in 0..100 {
+        patho.push_str("[a](( [b](x \" <!-- ")
+    }
+    patho.push_str("\n\n")
+    for _ in 0..400 {
+        patho.push_str("# dup\n")
+    }
+    let r_patho = render_markdown(std.bytes.Bytes.into_str_lossy(move patho), "p.md", 1, default_md_opts())?
+    assert r_patho.toc.len() == 400
+    assert r_patho.toc[399].id == "dup-400"
+}

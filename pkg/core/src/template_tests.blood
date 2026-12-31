@@ -113,4 +113,82 @@ test "builtin default templates contain zero script tags and zero inline styles"
     assert starter_about_md().contains("+++")
     assert starter_hello_post_md("2026-01-15").contains("date = 2026-01-15")
     assert starter_head_html().contains("<!--")
+    assert starter_style_css().contains(".align-center")
+}
+
+test "template engine enforces block nesting cap multiline whitespace syntax errors include depth and extra timestamps" {
+    // Multiline tags & flexible whitespace
+    let ws_store = TemplateStore {
+        overrides: [
+            TplTemplate { name: "ws.html", src: "{% if\tflag %}{% for x\tin\nitems %}{{\n  x\n}}{% endfor %}{% endif %}" },
+        ],
+    }
+    let ws_out = render_template(ws_store, "ws.html", [
+        TplField { key: "flag", value: .Bool(true) },
+        TplField { key: "items", value: .List([.Str("a"), .Str("b")]) },
+    ])?
+    assert ws_out == "ab"
+
+    // Unclosed block reports opening line, not line 1
+    let unc_store = TemplateStore {
+        overrides: [TplTemplate { name: "u.html", src: "line1\nline2\n{% if ok %}\nhi" }],
+    }
+    match (try render_template(unc_store, "u.html", [TplField { key: "ok", value: .Bool(true) }])) {
+        .Err(e) => assert e.line == 3,
+        .Ok(_) => assert false,
+    }
+
+    // Nesting limit > 64 -> NestingLimit
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..70 {
+        deep.push_str("{% if x %}")
+    }
+    for _ in 0..70 {
+        deep.push_str("{% endif %}")
+    }
+    let deep_store = TemplateStore {
+        overrides: [TplTemplate { name: "d.html", src: std.bytes.Bytes.into_str_lossy(move deep) }],
+    }
+    match (try render_template(deep_store, "d.html", [TplField { key: "x", value: .Bool(true) }])) {
+        .Err(e) => assert e.kind == .NestingLimit,
+        .Ok(_) => assert false,
+    }
+
+    // Unsupported syntax rejections
+    let bad_srcs = [
+        "{%- if x %}{% endif %}",
+        "{% if x -%}{% endif %}",
+        "{{- x }}",
+        "{{ x -}}",
+        "{% if x %}{% elif y %}{% endif %}",
+        "{% if x %}{% else if y %}{% endif %}",
+        "{{ x | raw | raw }}",
+        "{{ x | upper }}",
+        "{% if x == y %}{% endif %}",
+    ]
+    for bs in bad_srcs {
+        let s = TemplateStore { overrides: [TplTemplate { name: "bad.html", src: bs.clone() }] }
+        assert (try render_template(s, "bad.html", [TplField { key: "x", value: .Bool(true) }])).is_err()
+    }
+
+    // Non-cyclic include depth > 16 rejected
+    let chain: Vec<TplTemplate> = []
+    let k: u64 = 0
+    while k < 18 {
+        let next = k + 1
+        let src = if k < 17 { "{% include \"t${next}.html\" %}" } else { "leaf" }
+        chain.push(TplTemplate { name: "t${k}.html", src })
+        k += 1
+    }
+    assert (try render_template(TemplateStore { overrides: move chain }, "t0.html", [])).is_err()
+
+    // [extra] RFC 3339 timestamp preserves time component
+    let ts = std.time.utc(std.time.parse_rfc3339("2026-01-15T14:30:00Z")?)
+    let d_only = std.time.parse_date("2026-01-15")?
+    let ex = extra_to_tpl([
+        ExtraEntry { key: "ts", value: .Date(.Instant(ts)) },
+        ExtraEntry { key: "day", value: .Date(.DateOnly(d_only)) },
+    ])
+    let ts_store = TemplateStore { overrides: [TplTemplate { name: "ts.html", src: "{{ e.ts }}|{{ e.day }}" }] }
+    assert render_template(ts_store, "ts.html", [TplField { key: "e", value: move ex }])? == "2026-01-15T14:30:00Z|2026-01-15"
 }

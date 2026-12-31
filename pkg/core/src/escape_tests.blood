@@ -1,8 +1,20 @@
 namespace blood_simple.core
 
+priv fn check_escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    escape_html_into(s, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn check_escape_xml(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    escape_xml_into(s, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 test "html escaping escapes all five characters" {
-    assert escape_html("<a href=\"x\" title='y'>a & b</a>") == "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;a &amp; b&lt;/a&gt;"
-    assert escape_html("plain text") == "plain text"
+    assert check_escape_html("<a href=\"x\" title='y'>a & b</a>") == "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;a &amp; b&lt;/a&gt;"
+    assert check_escape_html("plain text") == "plain text"
 }
 
 test "xml escaping strips forbidden control chars and escapes entities" {
@@ -15,7 +27,7 @@ test "xml escaping strips forbidden control chars and escapes entities" {
     raw.push_byte(31)
     raw.push_str("\t\n<b]]>\"'&")
     let s = std.bytes.Bytes.into_str(move raw)?
-    assert escape_xml(s) == "a\t\n&lt;b]]&gt;&quot;&apos;&amp;"
+    assert check_escape_xml(s) == "a\t\n&lt;b]]&gt;&quot;&apos;&amp;"
 }
 
 test "cdata encoding strips control chars and splits closing token" {
@@ -65,6 +77,8 @@ test "url allowlists block javascript vbscript controls and svg data URIs" {
     assert !is_safe_link_url("vbscript:msgbox(1)")
     assert !is_safe_link_url("data:text/html,<script>alert(1)</script>")
     assert !is_safe_link_url("file:///etc/passwd")
+    assert !is_safe_link_url("/\\evil.com")
+    assert !is_safe_link_url("\\evil.com")
 
     assert is_safe_image_url("/img/photo.png")
     assert is_safe_image_url("https://example.com/a.webp")
@@ -73,6 +87,7 @@ test "url allowlists block javascript vbscript controls and svg data URIs" {
     assert !is_safe_image_url("data:image/svg+xml;base64,PHN2Zz4=")
     assert !is_safe_image_url("data:image/svg+xml,<svg onload=alert(1)>")
     assert !is_safe_image_url("javascript:alert(1)")
+    assert !is_safe_image_url("/\\evil.com/a.png")
 }
 
 test "parse_base_url validates scheme host subpath and rejects userinfo query fragment" {

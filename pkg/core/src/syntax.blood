@@ -41,7 +41,7 @@ priv fn first_info_token(info: str) -> str {
         out.push_byte(ascii_lower_byte(b[i]))
         i += 1
     }
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn parse_syntax_lang(info: str) -> Option<SyntaxLang> {
@@ -98,11 +98,11 @@ priv fn syntax_lang_canonical(lang: SyntaxLang) -> str {
     }
 }
 
-priv fn push_tok_span(cls: str, text: str, mut out: std.bytes.Bytes) {
+priv fn push_tok_span_bytes(cls: str, b: [u8], mut out: std.bytes.Bytes) {
     out.push_str("<span class=\"")
     out.push_str(cls)
     out.push_str("\">")
-    escape_html_into(text, mut out)
+    escape_html_bytes_into(b, mut out)
     out.push_str("</span>")
 }
 
@@ -114,7 +114,7 @@ priv fn is_ident_cont(c: u8) -> bool {
     is_ident_start(c) || (c >= 48 && c <= 57)
 }
 
-priv fn is_keyword(lang: SyntaxLang, w: str) -> bool {
+priv fn is_keyword(lang: SyntaxLang, w: view str) -> bool {
     match lang {
         .Blood => w == "pub" || w == "priv" || w == "fn" || w == "struct" || w == "enum"
             || w == "trait" || w == "impl" || w == "service" || w == "layer" || w == "namespace"
@@ -168,7 +168,7 @@ priv fn is_keyword(lang: SyntaxLang, w: str) -> bool {
             || w == "export" || w == "return" || w == "exit" || w == "set" || w == "true"
             || w == "false",
         .Sql => {
-            let lw = std.text.ascii_lower_str(w)
+            let lw = std.text.ascii_lower_str(w.to_owned())
             lw == "select" || lw == "from" || lw == "where" || lw == "join" || lw == "left"
                 || lw == "right" || lw == "inner" || lw == "outer" || lw == "on" || lw == "group"
                 || lw == "by" || lw == "order" || lw == "asc" || lw == "desc" || lw == "limit"
@@ -186,7 +186,7 @@ priv fn is_keyword(lang: SyntaxLang, w: str) -> bool {
     }
 }
 
-priv fn is_builtin_type(lang: SyntaxLang, w: str) -> bool {
+priv fn is_builtin_type(lang: SyntaxLang, w: view str) -> bool {
     match lang {
         .Blood => w == "u8" || w == "u16" || w == "u32" || w == "u64"
             || w == "i8" || w == "i16" || w == "i32" || w == "i64"
@@ -207,12 +207,26 @@ priv fn is_builtin_type(lang: SyntaxLang, w: str) -> bool {
         .Python => w == "int" || w == "str" || w == "float" || w == "bool" || w == "list"
             || w == "dict" || w == "set" || w == "tuple" || w == "bytes",
         .Sql => {
-            let lw = std.text.ascii_lower_str(w)
+            let lw = std.text.ascii_lower_str(w.to_owned())
             lw == "int" || lw == "integer" || lw == "bigint" || lw == "text"
                 || lw == "varchar" || lw == "boolean" || lw == "timestamp" || lw == "jsonb"
         }
         _ => false,
     }
+}
+
+priv fn has_prefix_bytes(b: [u8], prefix: [u8]) -> bool {
+    if b.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if b[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 priv fn highlight_diff_into(code: str, mut out: std.bytes.Bytes) {
@@ -221,17 +235,17 @@ priv fn highlight_diff_into(code: str, mut out: std.bytes.Bytes) {
     while at < b.len() {
         let start = at
         let end = std.bytes.next_line(b, mut at)
-        let line = std.text.from_utf8_lossy(b[start..end])
+        let line = b[start..end]
         if end > start {
             let c0 = b[start]
-            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
-                push_tok_span("tok-attr", line, mut out)
+            if has_prefix_bytes(line, b"+++") || has_prefix_bytes(line, b"---") || has_prefix_bytes(line, b"@@") {
+                push_tok_span_bytes("tok-attr", line, mut out)
             } else if c0 == 43 {
-                push_tok_span("tok-add", line, mut out)
+                push_tok_span_bytes("tok-add", line, mut out)
             } else if c0 == 45 {
-                push_tok_span("tok-del", line, mut out)
+                push_tok_span_bytes("tok-del", line, mut out)
             } else {
-                escape_html_into(line, mut out)
+                escape_html_bytes_into(line, mut out)
             }
         }
         if at <= b.len() && end < at {
@@ -255,12 +269,12 @@ priv fn highlight_html_into(code: str, mut out: std.bytes.Bytes) {
             } else {
                 i = b.len()
             }
-            push_tok_span("tok-cmt", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-cmt", b[start..i], mut out)
         } else if b[i] == 60 {
-            push_tok_span("tok-punc", "<", mut out)
+            push_tok_span_bytes("tok-punc", b"<", mut out)
             i += 1
             if i < b.len() && (b[i] == 47 || b[i] == 33 || b[i] == 63) {
-                push_tok_span("tok-punc", std.text.from_utf8_lossy(b[i..i + 1]), mut out)
+                push_tok_span_bytes("tok-punc", b[i..i + 1], mut out)
                 i += 1
             }
             let tstart = i
@@ -268,7 +282,7 @@ priv fn highlight_html_into(code: str, mut out: std.bytes.Bytes) {
                 i += 1
             }
             if i > tstart {
-                push_tok_span("tok-kw", std.text.from_utf8_lossy(b[tstart..i]), mut out)
+                push_tok_span_bytes("tok-kw", b[tstart..i], mut out)
             }
             while i < b.len() && b[i] != 62 {
                 let c = b[i]
@@ -282,15 +296,15 @@ priv fn highlight_html_into(code: str, mut out: std.bytes.Bytes) {
                     if i < b.len() {
                         i += 1
                     }
-                    push_tok_span("tok-str", std.text.from_utf8_lossy(b[sstart..i]), mut out)
+                    push_tok_span_bytes("tok-str", b[sstart..i], mut out)
                 } else if is_ascii_alnum(c) || c == 45 || c == 95 {
                     let astart = i
                     while i < b.len() && (is_ascii_alnum(b[i]) || b[i] == 45 || b[i] == 95 || b[i] == 58) {
                         i += 1
                     }
-                    push_tok_span("tok-key", std.text.from_utf8_lossy(b[astart..i]), mut out)
+                    push_tok_span_bytes("tok-key", b[astart..i], mut out)
                 } else if c == 61 || c == 47 {
-                    push_tok_span("tok-punc", std.text.from_utf8_lossy(b[i..i + 1]), mut out)
+                    push_tok_span_bytes("tok-punc", b[i..i + 1], mut out)
                     i += 1
                 } else {
                     let pstart = i
@@ -298,11 +312,11 @@ priv fn highlight_html_into(code: str, mut out: std.bytes.Bytes) {
                     while i < b.len() && b[i] >= 0x80 {
                         i += 1
                     }
-                    escape_html_into(std.text.from_utf8_lossy(b[pstart..i]), mut out)
+                    escape_html_bytes_into(b[pstart..i], mut out)
                 }
             }
             if i < b.len() && b[i] == 62 {
-                push_tok_span("tok-punc", ">", mut out)
+                push_tok_span_bytes("tok-punc", b">", mut out)
                 i += 1
             }
         } else {
@@ -310,7 +324,7 @@ priv fn highlight_html_into(code: str, mut out: std.bytes.Bytes) {
             while i < b.len() && b[i] != 60 {
                 i += 1
             }
-            escape_html_into(std.text.from_utf8_lossy(b[start..i]), mut out)
+            escape_html_bytes_into(b[start..i], mut out)
         }
     }
 }
@@ -338,27 +352,27 @@ priv fn highlight_json_into(code: str, mut out: std.bytes.Bytes) {
                 scan += 1
             }
             let cls = if scan < b.len() && b[scan] == 58 { "tok-key" } else { "tok-str" }
-            push_tok_span(cls, std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes(cls, b[start..i], mut out)
         } else if (c >= 48 && c <= 57) || (c == 45 && i + 1 < b.len() && b[i + 1] >= 48 && b[i + 1] <= 57) {
             let start = i
             i += 1
             while i < b.len() && ((b[i] >= 48 && b[i] <= 57) || b[i] == 46 || b[i] == 101 || b[i] == 69 || b[i] == 43 || b[i] == 45) {
                 i += 1
             }
-            push_tok_span("tok-num", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-num", b[start..i], mut out)
         } else if is_ident_start(c) {
             let start = i
             while i < b.len() && is_ident_cont(b[i]) {
                 i += 1
             }
-            let w = std.text.from_utf8_lossy(b[start..i])
+            let w: view str = code[start..i]
             if is_keyword(.Json, w) {
-                push_tok_span("tok-kw", w, mut out)
+                push_tok_span_bytes("tok-kw", b[start..i], mut out)
             } else {
-                escape_html_into(w, mut out)
+                escape_html_bytes_into(b[start..i], mut out)
             }
         } else if c == 123 || c == 125 || c == 91 || c == 93 || c == 58 || c == 44 {
-            push_tok_span("tok-punc", std.text.from_utf8_lossy(b[i..i + 1]), mut out)
+            push_tok_span_bytes("tok-punc", b[i..i + 1], mut out)
             i += 1
         } else {
             let start = i
@@ -366,7 +380,7 @@ priv fn highlight_json_into(code: str, mut out: std.bytes.Bytes) {
             while i < b.len() && b[i] >= 0x80 {
                 i += 1
             }
-            escape_html_into(std.text.from_utf8_lossy(b[start..i]), mut out)
+            escape_html_bytes_into(b[start..i], mut out)
         }
     }
 }
@@ -389,14 +403,14 @@ priv fn highlight_toml_into(code: str, mut out: std.bytes.Bytes) {
             while i < b.len() && b[i] != 10 {
                 i += 1
             }
-            push_tok_span("tok-cmt", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-cmt", b[start..i], mut out)
             at_line_start = false
         } else if at_line_start && c == 91 {
             let start = i
             while i < b.len() && b[i] != 10 && b[i] != 35 {
                 i += 1
             }
-            push_tok_span("tok-attr", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-attr", b[start..i], mut out)
             at_line_start = false
         } else if c == 34 || c == 39 {
             let q = c
@@ -412,30 +426,30 @@ priv fn highlight_toml_into(code: str, mut out: std.bytes.Bytes) {
                     i += 1
                 }
             }
-            push_tok_span("tok-str", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-str", b[start..i], mut out)
             at_line_start = false
         } else if is_ascii_alnum(c) || c == 95 || c == 45 {
             let start = i
             while i < b.len() && (is_ascii_alnum(b[i]) || b[i] == 95 || b[i] == 45 || b[i] == 58) {
                 i += 1
             }
-            let tok = std.text.from_utf8_lossy(b[start..i])
+            let tok: view str = code[start..i]
             let scan = i
             while scan < b.len() && (b[scan] == 32 || b[scan] == 9) {
                 scan += 1
             }
             if at_line_start && scan < b.len() && b[scan] == 61 {
-                push_tok_span("tok-key", tok, mut out)
+                push_tok_span_bytes("tok-key", b[start..i], mut out)
             } else if is_keyword(.Toml, tok) {
-                push_tok_span("tok-kw", tok, mut out)
+                push_tok_span_bytes("tok-kw", b[start..i], mut out)
             } else if (c >= 48 && c <= 57) || (c == 45 && i > start + 1 && b[start + 1] >= 48 && b[start + 1] <= 57) {
-                push_tok_span("tok-num", tok, mut out)
+                push_tok_span_bytes("tok-num", b[start..i], mut out)
             } else {
-                escape_html_into(tok, mut out)
+                escape_html_bytes_into(b[start..i], mut out)
             }
             at_line_start = false
         } else if c == 61 || c == 91 || c == 93 || c == 44 {
-            push_tok_span("tok-punc", std.text.from_utf8_lossy(b[i..i + 1]), mut out)
+            push_tok_span_bytes("tok-punc", b[i..i + 1], mut out)
             i += 1
             at_line_start = false
         } else {
@@ -444,7 +458,7 @@ priv fn highlight_toml_into(code: str, mut out: std.bytes.Bytes) {
             while i < b.len() && b[i] >= 0x80 {
                 i += 1
             }
-            escape_html_into(std.text.from_utf8_lossy(b[start..i]), mut out)
+            escape_html_bytes_into(b[start..i], mut out)
             at_line_start = false
         }
     }
@@ -480,6 +494,23 @@ priv fn is_punct_byte(c: u8) -> bool {
     c == 40 || c == 41 || c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 59 || c == 46
 }
 
+priv fn is_rust_char_literal_at(b: [u8], pos: u64) -> bool {
+    if pos + 2 >= b.len() || b[pos] != 39 {
+        return false
+    }
+    if b[pos + 1] == 92 {
+        let j = pos + 2
+        while j < b.len() && b[j] != 10 && j < pos + 14 {
+            if b[j] == 39 {
+                return true
+            }
+            j += 1
+        }
+        return false
+    }
+    b[pos + 1] != 39 && b[pos + 1] != 10 && b[pos + 2] == 39
+}
+
 priv fn highlight_generic_into(code: str, lang: SyntaxLang, mut out: std.bytes.Bytes) {
     let b: [u8] = code
     let i: u64 = 0
@@ -490,7 +521,7 @@ priv fn highlight_generic_into(code: str, lang: SyntaxLang, mut out: std.bytes.B
             while i < b.len() && b[i] != 10 {
                 i += 1
             }
-            push_tok_span("tok-cmt", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-cmt", b[start..i], mut out)
         } else if uses_block_comments(lang) && c == 47 && i + 1 < b.len() && b[i + 1] == 42 {
             let start = i
             i += 2
@@ -502,33 +533,40 @@ priv fn highlight_generic_into(code: str, lang: SyntaxLang, mut out: std.bytes.B
             } else {
                 i = b.len()
             }
-            push_tok_span("tok-cmt", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-cmt", b[start..i], mut out)
         } else if uses_hash_comments(lang) && c == 35 {
             let start = i
             while i < b.len() && b[i] != 10 {
                 i += 1
             }
-            push_tok_span("tok-cmt", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-cmt", b[start..i], mut out)
         } else if lang == .Sql && c == 45 && i + 1 < b.len() && b[i + 1] == 45 {
             let start = i
             while i < b.len() && b[i] != 10 {
                 i += 1
             }
-            push_tok_span("tok-cmt", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-cmt", b[start..i], mut out)
         } else if (lang == .Blood || lang == .Python || lang == .Css) && c == 64 && i + 1 < b.len() && is_ident_start(b[i + 1]) {
             let start = i
             i += 1
             while i < b.len() && (is_ident_cont(b[i]) || b[i] == 46 || b[i] == 45) {
                 i += 1
             }
-            push_tok_span("tok-attr", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-attr", b[start..i], mut out)
         } else if lang == .C && c == 35 {
             let start = i
             i += 1
             while i < b.len() && is_ident_cont(b[i]) {
                 i += 1
             }
-            push_tok_span("tok-attr", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-attr", b[start..i], mut out)
+        } else if lang == .Rust && c == 39 && !is_rust_char_literal_at(b, i) && i + 1 < b.len() && is_ident_start(b[i + 1]) {
+            let start = i
+            i += 1
+            while i < b.len() && is_ident_cont(b[i]) {
+                i += 1
+            }
+            push_tok_span_bytes("tok-attr", b[start..i], mut out)
         } else if c == 34 || c == 39 || (c == 96 && (lang == .JavaScript || lang == .TypeScript || lang == .Shell)) {
             let q = c
             let start = i
@@ -545,51 +583,51 @@ priv fn highlight_generic_into(code: str, lang: SyntaxLang, mut out: std.bytes.B
                     i += 1
                 }
             }
-            push_tok_span("tok-str", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-str", b[start..i], mut out)
         } else if c >= 48 && c <= 57 {
             let start = i
             while i < b.len() && (is_ascii_alnum(b[i]) || b[i] == 95 || b[i] == 46) {
                 i += 1
             }
-            push_tok_span("tok-num", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-num", b[start..i], mut out)
         } else if lang == .Css && c == 45 && i + 1 < b.len() && b[i + 1] == 45 {
             let start = i
             i += 2
             while i < b.len() && (is_ascii_alnum(b[i]) || b[i] == 45 || b[i] == 95) {
                 i += 1
             }
-            push_tok_span("tok-key", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-key", b[start..i], mut out)
         } else if is_ident_start(c) {
             let start = i
             while i < b.len() && (is_ident_cont(b[i]) || (lang == .Css && b[i] == 45)) {
                 i += 1
             }
-            let w = std.text.from_utf8_lossy(b[start..i])
+            let w: view str = code[start..i]
             let scan = i
             while scan < b.len() && (b[scan] == 32 || b[scan] == 9) {
                 scan += 1
             }
             if is_keyword(lang, w) {
-                push_tok_span("tok-kw", w, mut out)
+                push_tok_span_bytes("tok-kw", b[start..i], mut out)
             } else if is_builtin_type(lang, w) {
-                push_tok_span("tok-ty", w, mut out)
+                push_tok_span_bytes("tok-ty", b[start..i], mut out)
             } else if lang == .Css && scan < b.len() && b[scan] == 58 {
-                push_tok_span("tok-key", w, mut out)
+                push_tok_span_bytes("tok-key", b[start..i], mut out)
             } else if scan < b.len() && b[scan] == 40 {
-                push_tok_span("tok-fn", w, mut out)
+                push_tok_span_bytes("tok-fn", b[start..i], mut out)
             } else if c >= 65 && c <= 90 && (lang == .Blood || lang == .Rust || lang == .TypeScript || lang == .Python) {
-                push_tok_span("tok-ty", w, mut out)
+                push_tok_span_bytes("tok-ty", b[start..i], mut out)
             } else {
-                escape_html_into(w, mut out)
+                escape_html_bytes_into(b[start..i], mut out)
             }
         } else if is_operator_byte(c) {
             let start = i
             while i < b.len() && is_operator_byte(b[i]) {
                 i += 1
             }
-            push_tok_span("tok-op", std.text.from_utf8_lossy(b[start..i]), mut out)
+            push_tok_span_bytes("tok-op", b[start..i], mut out)
         } else if is_punct_byte(c) {
-            push_tok_span("tok-punc", std.text.from_utf8_lossy(b[i..i + 1]), mut out)
+            push_tok_span_bytes("tok-punc", b[i..i + 1], mut out)
             i += 1
         } else {
             let start = i
@@ -597,7 +635,7 @@ priv fn highlight_generic_into(code: str, lang: SyntaxLang, mut out: std.bytes.B
             while i < b.len() && b[i] >= 0x80 {
                 i += 1
             }
-            escape_html_into(std.text.from_utf8_lossy(b[start..i]), mut out)
+            escape_html_bytes_into(b[start..i], mut out)
         }
     }
 }

@@ -128,4 +128,104 @@ test "rejects exact and file-vs-directory output collisions and reserved page sl
         .Err(e) => assert e.kind == .InvalidSlug,
         .Ok(_) => assert false,
     }
+
+    // Non-adjacent file-vs-directory collision (ASCII '-' sorts before '/')
+    let non_adj = SiteInput {
+        config_toml: "title = \"T\"\nbase_url = \"https://example.com\"\n",
+        posts: [],
+        pages: [
+            SourceFile { path: "about.md", bytes: std.bytes.of_str("+++\ntitle = \"About\"\n+++\nhi\n") },
+            SourceFile { path: "about-us.md", bytes: std.bytes.of_str("+++\ntitle = \"About Us\"\n+++\nhi\n") },
+        ],
+        templates: [],
+        static_files: [SourceFile { path: "about", bytes: std.bytes.of_str("file") }],
+    }
+    match (try build_site(non_adj, BuildOptions {})) {
+        .Err(e) => assert e.kind == .RouteCollision,
+        .Ok(_) => assert false,
+    }
+
+    // Exact output collision (static/index.html vs generated home)
+    let exact_col = SiteInput {
+        config_toml: "title = \"T\"\nbase_url = \"https://example.com\"\n",
+        posts: [],
+        pages: [],
+        templates: [],
+        static_files: [SourceFile { path: "index.html", bytes: std.bytes.of_str("dup") }],
+    }
+    match (try build_site(exact_col, BuildOptions {})) {
+        .Err(e) => assert e.kind == .RouteCollision,
+        .Ok(_) => assert false,
+    }
+}
+
+test "handles nested posts same-date tie-break feed toggles template overrides and frontmatter errors" {
+    let input = SiteInput {
+        config_toml: "title = \"T\"\nbase_url = \"https://example.com\"\ngenerate_atom = false\ngenerate_rss = false\ngenerate_sitemap = false\nfeed_limit = 0\n",
+        posts: [
+            SourceFile { path: "2026/2026-01-15-zebra.md", bytes: std.bytes.of_str("+++\ntitle = \"Zebra\"\ntags = [\"Rust\", \"Rust\"]\ntemplate = \"custom.html\"\n+++\nZ.\n") },
+            SourceFile { path: "2026/2026-01-15-alpha.md", bytes: std.bytes.of_str("+++\ntitle = \"Alpha\"\n+++\nA.\n") },
+        ],
+        pages: [],
+        templates: [
+            SourceFile { path: "custom.html", bytes: std.bytes.of_str("<section class=\"custom\">{{ post.title }}</section>") },
+        ],
+        static_files: [],
+    }
+    let out = build_site(input, BuildOptions {})?
+    assert out.files.get_view("atom.xml").is_none()
+    assert out.files.get_view("rss.xml").is_none()
+    assert out.files.get_view("sitemap.xml").is_none()
+    let z = file_text(out, "posts/zebra/index.html")?
+    assert z.contains("<section class=\"custom\">Zebra</section>")
+    let home = file_text(out, "index.html")?
+    let pos_a = home.find("Alpha")?
+    let pos_z = home.find("Zebra")?
+    assert pos_a < pos_z
+    let tag_pg = file_text(out, "tags/rust/index.html")?
+    assert tag_pg.contains("<title>Rust — T</title>")
+
+    // Frontmatter validation errors
+    let bad_order = SiteInput {
+        config_toml: "title = \"T\"\nbase_url = \"https://example.com\"\n",
+        posts: [SourceFile { path: "2026-01-15-a.md", bytes: std.bytes.of_str("+++\ntitle = \"A\"\nseries_order = 1\n+++\nhi\n") }],
+        pages: [],
+        templates: [],
+        static_files: [],
+    }
+    match (try build_site(bad_order, BuildOptions {})) {
+        .Err(e) => {
+            assert e.kind == .Frontmatter
+            assert e.line == 3
+        }
+        .Ok(_) => assert false,
+    }
+
+    let bad_extra = SiteInput {
+        config_toml: "title = \"T\"\nbase_url = \"https://example.com\"\n",
+        posts: [SourceFile { path: "2026-01-15-a.md", bytes: std.bytes.of_str("+++\ntitle = \"A\"\n[extra]\nnested = [[1]]\n+++\nhi\n") }],
+        pages: [],
+        templates: [],
+        static_files: [],
+    }
+    match (try build_site(bad_extra, BuildOptions {})) {
+        .Err(e) => assert e.kind == .Frontmatter,
+        .Ok(_) => assert false,
+    }
+
+    // Tag spelling collision across posts
+    let tag_col = SiteInput {
+        config_toml: "title = \"T\"\nbase_url = \"https://example.com\"\n",
+        posts: [
+            SourceFile { path: "2026-01-15-a.md", bytes: std.bytes.of_str("+++\ntitle = \"A\"\ntags = [\"Blood\"]\n+++\nhi\n") },
+            SourceFile { path: "2026-01-16-b.md", bytes: std.bytes.of_str("+++\ntitle = \"B\"\ntags = [\"blood\"]\n+++\nhi\n") },
+        ],
+        pages: [],
+        templates: [],
+        static_files: [],
+    }
+    match (try build_site(tag_col, BuildOptions {})) {
+        .Err(e) => assert e.kind == .RouteCollision,
+        .Ok(_) => assert false,
+    }
 }

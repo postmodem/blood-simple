@@ -107,6 +107,53 @@ test "serve security blocks DNS rebinding cross-origin SSE traversal 405 and smu
     assert ev.ends_with("}\n\n")
     assert !ev.contains("\nevent: reload")
     assert format_serve_base_url("::1", 8080) == "http://[::1]:8080"
+
+    // Host / Origin authority bypasses & bare-LF smuggling & duplicate Origin / Content-Length
+    assert decision_text(handle_http_request("GET /__livereload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:x@evil.com:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 403 Forbidden\r\n")
+    assert decision_text(handle_http_request("GET /__livereload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://[::1]:foo:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 403 Forbidden\r\n")
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:garbage\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 403 Forbidden\r\n")
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: localhost:99999\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 403 Forbidden\r\n")
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\nTransfer-Encoding: chunked\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert decision_text(handle_http_request("GET /__livereload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://evil.com\r\nOrigin: http://127.0.0.1:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    // Port-80 Origin without explicit :80 accepted; loopback ignores extra_allowed_host
+    let pol80 = ServePolicy { bind_host: "127.0.0.1", port: 80, is_loopback: true, extra_allowed_host: .Some("example.com"), reload_enabled: true }
+    assert handle_http_request("GET /__livereload HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\n\r\n", pol80, out, 0) is .UpgradeSse(_)
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", pol80, out, 0)).starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+    // Non-loopback allows bind host and extra --base-url host (including IPv6)
+    let pol_lan = ServePolicy { bind_host: "192.168.1.5", port: 8080, is_loopback: false, extra_allowed_host: .Some("::1"), reload_enabled: true }
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: 192.168.1.5:8080\r\n\r\n", pol_lan, out, 0)).starts_with("HTTP/1.1 200 OK\r\n")
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", pol_lan, out, 0)).starts_with("HTTP/1.1 200 OK\r\n")
+
+    // Header count cap (> 64 -> 431), SSE cap (>= 32 -> 503), double-encoded path does not traverse
+    let many_hdrs = std.bytes.Bytes.new()
+    many_hdrs.push_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n")
+    for k in 0..65 {
+        many_hdrs.push_str("X-H$k: v\r\n")
+    }
+    many_hdrs.push_str("\r\n")
+    assert decision_text(handle_http_request(many_hdrs.view_of(), pol, out, 0)).starts_with("HTTP/1.1 431 ")
+    assert decision_text(handle_http_request("GET /__livereload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, MAX_SSE_CLIENTS)).starts_with("HTTP/1.1 503 ")
+    assert decision_text(handle_http_request("GET /%252e%252e/ HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 404 Not Found\r\n")
+
+    // Strict --host validation
+    assert is_valid_bind_host("127.0.0.1")
+    assert is_valid_bind_host("::1")
+    assert is_valid_bind_host("[::1]")
+    assert is_valid_bind_host("dev.example.com")
+    assert !is_valid_bind_host("---")
+    assert !is_valid_bind_host("-bad.host")
+    assert !is_valid_bind_host("foo..bar")
+    assert !is_valid_bind_host("not:an:ipv6")
+
+    // Live-reload injection ignores </body> inside trailing HTML comments and scripts
+    let tricky_html = "<html><body><p>ok</p></body><!-- </body> --></html>"
+    let inj = std.text.from_utf8_lossy(inject_livereload_html(tricky_html).view_of())
+    assert inj.contains("<p>ok</p><script>")
+    assert inj.contains("</script></body><!-- </body> -->")
+    assert inj.contains("(document.body||document.documentElement)")
 }
 
 test "single-threaded loopback serve handles live HTTP GET over ephemeral port" {
@@ -131,7 +178,7 @@ test "single-threaded loopback serve handles live HTTP GET over ephemeral port" 
 
         let poll = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poll) ?? () }
-        assert serve_watch_token(mut poll, listener_fd, SERVE_LISTENER_TOKEN, std.sys.Interest.of(.Readable))
+        assert serve_register_token(mut poll, listener_fd, SERVE_LISTENER_TOKEN, std.sys.Interest.of(.Readable))
 
         let rt = ServerRuntime {
             listener_fd,
@@ -145,6 +192,7 @@ test "single-threaded loopback serve handles live HTTP GET over ephemeral port" 
             output: move out,
             layout: blood_simple.core.SiteLayoutConfig { posts_dir: "content/posts", pages_dir: "content", output_dir: "dist" },
             conns: [],
+            next_token: 1,
             generation: 1,
             last_fp: "",
             pending_fp: .None,

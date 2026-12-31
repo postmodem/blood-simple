@@ -147,12 +147,53 @@ test "toml parser never traps on arbitrary utf8" (seed: u64, mut t: std.Tape) {
     let raw = t.utf8(128)
     let _ = try parse_toml_doc(raw, "fuzz.toml", 1)
     let _ = try split_frontmatter(raw, "fuzz.md")
-    let eh = escape_html(raw)
+    let eh = check_escape_html(raw)
     assert !eh.contains("<")
-    let ex = escape_xml(raw)
+    let ex = check_escape_xml(raw)
     assert !ex.contains("<")
     let et = escape_toml_string(raw)
     assert et.len() >= 2
     let sl = slugify(raw)
     assert sl.is_empty() || is_valid_slug(sl)
+}
+
+test "toml handles b/f escapes multiline trimming 4-5 quotes and rejects control chars and negative utc years" {
+    let raw = "esc = \"\\b\\f\"\nml = \"\"\"\nhello \\\n   world\"\"\"\"\"\nlit = '''a'''''\n"
+    let doc = parse_toml_doc(raw, "ext.toml", 1)?
+    match doc.root.entries[0].value {
+        .Str(s) => {
+            let b: [u8] = s
+            assert b.len() == 2 && b[0] == 8 && b[1] == 12
+        }
+        _ => assert false,
+    }
+    match doc.root.entries[1].value {
+        .Str(s) => assert s == "hello world\"\"",
+        _ => assert false,
+    }
+    match doc.root.entries[2].value {
+        .Str(s) => assert s == "a''",
+        _ => assert false,
+    }
+    // Control char inside multiline array comment rejected
+    let ctrl_arr = std.bytes.Bytes.new()
+    ctrl_arr.push_str("a = [\n  # bad")
+    ctrl_arr.push_byte(7)
+    ctrl_arr.push_str("\n  1\n]\n")
+    let ctrl_str = std.bytes.Bytes.into_str(move ctrl_arr)?
+    assert (try parse_toml_doc(ctrl_str, "ctrl.toml", 1)).is_err()
+
+    // Negative UTC-normalized year rejected
+    assert (try parse_toml_doc("d = 0000-01-01T00:00:00+05:00\n", "yr.toml", 1)).is_err()
+
+    // Redefined [extra] and [nav]/[[nav]] conflict rejected
+    assert (try parse_site_config("title = \"a\"\nbase_url = \"https://example.com\"\n[extra]\na = 1\n[extra]\nb = 2\n", .None)).is_err()
+    assert (try parse_site_config("title = \"a\"\nbase_url = \"https://example.com\"\n[nav]\na = 1\n[[nav]]\nlabel = \"x\"\nhref = \"/\"\n", .None)).is_err()
+
+    // Accurate line numbers on missing [[nav]].href
+    let missing_href = "title = \"a\"\nbase_url = \"https://example.com\"\n\n[[nav]]\nlabel = \"Home\"\n"
+    match (try parse_site_config(missing_href, .None)) {
+        .Err(e) => assert e.line == 4,
+        .Ok(_) => assert false,
+    }
 }

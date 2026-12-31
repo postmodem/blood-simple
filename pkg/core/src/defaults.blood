@@ -299,5 +299,8 @@ code { font-family: var(--font-mono); }
 .tok-key { color: var(--tok-key); }
 .tok-add { color: var(--tok-add); }
 .tok-del { color: var(--tok-del); }
+.align-left { text-align: left; }
+.align-center { text-align: center; }
+.align-right { text-align: right; }
 "#
 }

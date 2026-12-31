@@ -47,4 +47,18 @@ test "highlights all supported languages cleanly" {
     assert diff.contains("tok-attr")
     assert diff.contains("tok-del")
     assert diff.contains("tok-add")
+
+    // Remaining aliases & Rust lifetimes vs char literals
+    assert highlight_str("int x;\n", "h").contains("data-lang=\"c\"")
+    assert highlight_str("let x = 1;\n", "js").contains("data-lang=\"js\"")
+    assert highlight_str("type A = string;\n", "typescript").contains("data-lang=\"ts\"")
+    assert highlight_str("echo hi\n", "sh").contains("data-lang=\"sh\"")
+    assert highlight_str("echo hi\n", "shell").contains("data-lang=\"sh\"")
+    assert highlight_str("echo hi\n", "zsh").contains("data-lang=\"sh\"")
+    assert highlight_str("<root/>\n", "xml").contains("data-lang=\"html\"")
+
+    let rust_lt = highlight_str("fn f<'a>(s: &'a str, c: char) -> char { 'x' }\n", "rust")
+    assert rust_lt.contains("<span class=\"tok-attr\">&#39;a</span>")
+    assert rust_lt.contains("<span class=\"tok-str\">&#39;x&#39;</span>")
+    assert !rust_lt.contains("<span class=\"tok-str\">&#39;a")
 }

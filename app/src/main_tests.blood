@@ -112,5 +112,38 @@ test "build-before-clean preserves existing dist on error and safe-clean refuses
         assert run_build(BuildCliArgs { root: "site", output: .Some("ext-out"), drafts: false, base_url: .None, clean: true }) == 0
         assert std.sys.Fs.exists("ext-out/.blood-simple-output")?
         assert run_build(BuildCliArgs { root: "site", output: .Some("ext-out"), drafts: false, base_url: .None, clean: true }) == 0
+
+        // --no-clean must NOT write marker into external dir AND still refuses .git / protected dirs
+        write_file_truncate("ext-noclean/keep.txt", "keep")?
+        assert run_build(BuildCliArgs { root: "site", output: .Some("ext-noclean"), drafts: false, base_url: .None, clean: false }) == 0
+        assert !std.sys.Fs.exists("ext-noclean/.blood-simple-output")?
+        assert std.sys.Fs.exists("ext-noclean/keep.txt")?
+        assert run_build(BuildCliArgs { root: "site", output: .Some("site/.git"), drafts: false, base_url: .None, clean: false }) == 1
+        assert run_build(BuildCliArgs { root: "site", output: .Some("site/content"), drafts: false, base_url: .None, clean: false }) == 1
+
+        // new --page rejects reserved slugs and accepts normal page slugs
+        assert run_new(NewOptions { title: "Tags", root: "site", is_page: true, slug: .None, draft: false, series: .None, tags: .None }) == 1
+        assert run_new(NewOptions { title: "Uses", root: "site", is_page: true, slug: .None, draft: false, series: .None, tags: .None }) == 0
+        assert std.sys.Fs.exists("site/content/uses.md")?
+
+        // Intermediate symlink in posts_dir and trailing-slash symlink output rejected
+        std.sys.Fs.make_dir_all("outside/posts")?
+        write_file_truncate("outside/posts/2026-01-15-leak.md", "+++\ntitle = \"Leak\"\n+++\nsecret\n")?
+        std.sys.Fs.symlink("outside", "site/sublink")?
+        write_file_truncate("site/site.toml", "title = \"Test\"\nbase_url = \"https://example.com\"\nposts_dir = \"sublink/posts\"\n")?
+        assert run_build(BuildCliArgs { root: "site", output: .None, drafts: false, base_url: .None, clean: true }) == 1
+        assert run_new(NewOptions { title: "Escape", root: "site", is_page: false, slug: .None, draft: false, series: .None, tags: .None }) == 1
+
+        // Trailing-slash symlink output and symlinked .blood-simple-output marker rejected
+        write_file_truncate("site/site.toml", blood_simple.core.starter_site_toml())?
+        std.sys.Fs.make_dir_all("real-out")?
+        std.sys.Fs.symlink("real-out", "link-out")?
+        assert run_build(BuildCliArgs { root: "site", output: .Some("link-out/"), drafts: false, base_url: .None, clean: false }) == 1
+        assert run_init("link-out/", true) == 1
+
+        write_file_truncate("ext-sym/data.txt", "keep")?
+        std.sys.Fs.symlink("ext-sym/data.txt", "ext-sym/.blood-simple-output")?
+        assert run_build(BuildCliArgs { root: "site", output: .Some("ext-sym"), drafts: false, base_url: .None, clean: true }) == 1
+        assert std.sys.Fs.exists("ext-sym/data.txt")?
     }
 }

@@ -3,7 +3,7 @@ namespace blood_simple.core
 pub const VERSION: str = "0.1.0"
 
 @derive(Copy, Eq, Show)
-pub enum ErrorKind {
+pub enum Error.Kind {
     Toml,
     Config,
     Frontmatter,
@@ -17,7 +17,7 @@ pub enum ErrorKind {
 }
 
 pub struct Error {
-    pub kind: ErrorKind,
+    pub kind: Error.Kind,
     pub path: str,
     pub line: u64,
     pub message: str,
@@ -76,11 +76,11 @@ pub fn read_layout_config(config_toml: str) -> SiteLayoutConfig fails { Error } 
     }
 }
 
-priv fn sort_source_files(files: Vec<SourceFile>) -> Vec<SourceFile> fails { Error } {
-    let out: Vec<SourceFile> = []
-    for f in files {
+priv fn sort_source_files(move files: Vec<SourceFile>) -> Vec<SourceFile> fails { Error } {
+    let out: Vec<SourceFile> = Vec.with_capacity(files.len())
+    for f in move files {
         let norm = normalize_rel_path(f.path, f.path, 0)?
-        out.push(SourceFile { path: norm, bytes: f.bytes.clone() })
+        out.push(SourceFile { path: norm, bytes: move f.bytes })
     }
     out.sort_by { (a: SourceFile, b: SourceFile) -> std.Ordering => std.bytes.cmp(a.path, b.path) }
     out
@@ -88,10 +88,10 @@ priv fn sort_source_files(files: Vec<SourceFile>) -> Vec<SourceFile> fails { Err
 
 pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails { Error } {
     let cfg = parse_site_config(input.config_toml, options.base_url_override)?
-    let sorted_posts = sort_source_files(input.posts)?
-    let sorted_pages = sort_source_files(input.pages)?
-    let sorted_tpls = sort_source_files(input.templates)?
-    let sorted_static = sort_source_files(input.static_files)?
+    let sorted_posts = sort_source_files(input.posts.clone())?
+    let sorted_pages = sort_source_files(input.pages.clone())?
+    let sorted_tpls = sort_source_files(input.templates.clone())?
+    let sorted_static = sort_source_files(input.static_files.clone())?
 
     let overrides: Vec<TplTemplate> = []
     for tf in sorted_tpls {
@@ -155,7 +155,7 @@ pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails 
     let pidx: u64 = 0
     while pidx < posts.len() {
         let p = posts[pidx]
-        let p_desc = if p.summary.is_empty() { "${cfg.description}" } else { "${p.summary}" }
+        let p_desc = if p.summary.is_empty() { cfg.description.clone() } else { p.summary.clone() }
         let p_bytes = render_with_base(
             store,
             site_val,
@@ -179,7 +179,7 @@ pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails 
 
     // Standalone pages
     for pg in pages {
-        let pg_desc = if pg.summary.is_empty() { "${cfg.description}" } else { "${pg.summary}" }
+        let pg_desc = if pg.summary.is_empty() { cfg.description.clone() } else { pg.summary.clone() }
         let pg_bytes = render_with_base(
             store,
             site_val,
@@ -248,8 +248,8 @@ pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails 
             site_val,
             ViewMeta {
                 view_tpl: "tag.html",
-                page_title: "#${t.name} — ${cfg.title}",
-                page_description: "${cfg.description}",
+                page_title: "${t.name} — ${cfg.title}",
+                page_description: cfg.description.clone(),
                 canonical_url: "${cfg.base_url}/tags/${t.slug}/",
                 og_type: "website",
                 body_class: "view-tag",
@@ -290,7 +290,7 @@ pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails 
             ViewMeta {
                 view_tpl: "series.html",
                 page_title: "${s.name} — ${cfg.title}",
-                page_description: "${cfg.description}",
+                page_description: cfg.description.clone(),
                 canonical_url: "${cfg.base_url}/series/${s.slug}/",
                 og_type: "website",
                 body_class: "view-series",
@@ -347,11 +347,12 @@ pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails 
     }
 
     // Verbatim static assets
-    for sf in sorted_static {
+    for sf in move sorted_static {
+        let src_label = "static:${sf.path}"
         outputs.push(OutputEntry {
-            path: sf.path.clone(),
-            source: "static:${sf.path}",
-            bytes: sf.bytes.clone(),
+            path: move sf.path,
+            source: move src_label,
+            bytes: move sf.bytes,
         })
     }
 
