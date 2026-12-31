@@ -1,0 +1,61 @@
+namespace blood_simple
+
+@derive(cli.Command)
+@cli.Command(name: "blood-simple", about: "Zero-bloat, fast, dead-simple static publishing in Blood", version: "0.1.0")
+pub enum Cli {
+    @cli.Command(help: "Build the static site")
+    Build {
+        @cli.Command(long: "root", default: ".", help: "Site root directory")
+        root: str,
+        @cli.Command(long: "drafts", help: "Include draft posts and pages")
+        drafts: bool,
+    },
+}
+
+priv fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match cmd {
+        .Build { root, drafts } => {
+            let cfg_path = std.path.join(root, "site.toml")
+            let raw = std.sys.Fs.read_text(cfg_path) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("$cfg_path: failed to read site.toml")
+                    return 1
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("$cfg_path: invalid UTF-8")
+                    return 1
+                }
+            }
+            let input = blood_simple.core.SiteInput {
+                config_toml: raw,
+                posts: [],
+                pages: [],
+                templates: [],
+                static_files: [],
+            }
+            let opts = blood_simple.core.BuildOptions {
+                include_drafts: drafts,
+                base_url_override: .None,
+            }
+            let out = blood_simple.core.build_site(input, opts) catch {
+                e => {
+                    std.sys.Stdio.eprintln("$e")
+                    return 1
+                }
+            }
+            let line = "blood-simple ${blood_simple.core.VERSION}: built ${out.post_count} posts, ${out.page_count} pages, ${out.tag_count} tags, ${out.series_count} series (${out.files.len()} files)\n"
+            std.sys.Stdio.write_out(line) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            0
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli.run_as<Cli>("blood-simple", blood_simple.core.VERSION) { cmd =>
+            run_cli(cmd)
+        }
+    }
+}

@@ -1,0 +1,23 @@
+namespace blood_simple
+
+test "parses build subcommand" {
+    let parsed = cli.parse<Cli>(["build", "--root", "site", "--drafts"])?
+    match parsed {
+        .Build { root, drafts } => {
+            assert root == "site"
+            assert drafts
+        }
+    }
+}
+
+test "build command runs against MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let fd = std.sys.Fs.open("site.toml", std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "title = \"demo\"\nbase_url = \"https://example.com\"\n")?
+        let code = run_cli(Cli.Build { root: ".", drafts: false })
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("blood-simple 0.1.0")
+    }
+}

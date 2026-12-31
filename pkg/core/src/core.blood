@@ -1,0 +1,75 @@
+namespace blood_simple.core
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Config,
+}
+
+pub struct Error {
+    pub kind: ErrorKind,
+    pub path: str,
+    pub line: u64,
+    pub message: str,
+}
+
+impl std.Show for Error {
+    pub fn show(e: Error, mut s: str) {
+        s.push(e.path)
+        if e.line > 0 {
+            s.push(":")
+            std.text.push_u64(mut s, e.line)
+        }
+        s.push(": ")
+        s.push(e.message)
+    }
+}
+
+pub struct SourceFile {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct SiteInput {
+    pub config_toml: str,
+    pub posts: Vec<SourceFile>,
+    pub pages: Vec<SourceFile>,
+    pub templates: Vec<SourceFile>,
+    pub static_files: Vec<SourceFile>,
+}
+
+pub struct BuildOptions {
+    pub include_drafts: bool = false,
+    pub base_url_override: Option<str> = .None,
+}
+
+pub struct BuildOutput {
+    pub files: std.OrderedMap<str, Vec<u8>>,
+    pub post_count: u64,
+    pub page_count: u64,
+    pub tag_count: u64,
+    pub series_count: u64,
+}
+
+pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails { Error } {
+    if input.config_toml.trim().is_empty() {
+        fail Error {
+            kind: .Config,
+            path: "site.toml",
+            line: 1,
+            message: "empty site.toml",
+        }
+    }
+    let _ = options.include_drafts
+    let _ = options.base_url_override
+    let _ = input.templates.len()
+    let _ = input.static_files.len()
+    BuildOutput {
+        files: std.OrderedMap.new(),
+        post_count: input.posts.len(),
+        page_count: input.pages.len(),
+        tag_count: 0,
+        series_count: 0,
+    }
+}

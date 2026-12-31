@@ -1,0 +1,9 @@
+Package {
+    name: "blood-simple"
+    version: "0.1.0"
+    entry: "blood_simple.main"
+    caps: [.Fs, .Net, .Stdio, .Clock, .Env]
+    deps: [
+        Dep { name: "blood_simple.core", caps: [] }
+    ]
+}

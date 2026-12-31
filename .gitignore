@@ -1,0 +1,14 @@
+# Build artifacts & Blood caches
+.blood/
+build/
+dist/
+result
+result-*
+*.o
+*.a
+*.so
+
+# Environment & local secrets
+.env
+.envrc.local
+.direnv/
