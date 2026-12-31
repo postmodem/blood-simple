@@ -1,0 +1,50 @@
+namespace blood_simple.core
+
+priv fn highlight_str(code: str, info: str) -> str {
+    let out = std.bytes.Bytes.new()
+    highlight_code_into(code, info, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "canonicalizes language aliases and blocks raw info string injection" {
+    let blood = highlight_str("pub fn main() -> u8 { 0 }\n", "blood title=\"main.blood\"")
+    assert blood.contains("data-lang=\"blood\"")
+    assert blood.contains("class=\"lang-blood\"")
+    assert blood.contains("<span class=\"tok-kw\">pub</span>")
+    assert blood.contains("<span class=\"tok-fn\">main</span>")
+    assert blood.contains("<span class=\"tok-ty\">u8</span>")
+    assert !blood.contains("title=")
+
+    let rs = highlight_str("fn hi() -> usize { 42 }\n", "RS,linenos")
+    assert rs.contains("data-lang=\"rust\"")
+    assert rs.contains("class=\"lang-rust\"")
+
+    let py = highlight_str("@dec\ndef f(x: int):\n    # cmt\n    return \"hi\"\n", "py")
+    assert py.contains("data-lang=\"python\"")
+    assert py.contains("tok-attr")
+    assert py.contains("tok-kw")
+    assert py.contains("tok-cmt")
+    assert py.contains("tok-str")
+
+    let xss = highlight_str("x = 1\n", "blood\"><script>alert(1)</script>")
+    assert !xss.contains("<script>")
+    assert !xss.contains("data-lang=")
+    assert xss.starts_with("<pre class=\"code-block\"><code>")
+}
+
+test "highlights all supported languages cleanly" {
+    assert highlight_str("#include <stdio.h>\nint main() { return 0; }\n", "c").contains("data-lang=\"c\"")
+    assert highlight_str("const x = `hi`;\n", "javascript").contains("data-lang=\"js\"")
+    assert highlight_str("interface Foo { x: string }\n", "ts").contains("data-lang=\"ts\"")
+    assert highlight_str("let x = 1; in x\n", "nix").contains("data-lang=\"nix\"")
+    assert highlight_str("export FOO=\"bar\" # ok\n", "bash").contains("data-lang=\"sh\"")
+    assert highlight_str("[extra]\ntitle = \"hi\"\n", "toml").contains("data-lang=\"toml\"")
+    assert highlight_str("{\"key\": true, \"n\": 1}\n", "json").contains("tok-key")
+    assert highlight_str("<div class=\"a\"><!-- c --></div>\n", "html").contains("data-lang=\"html\"")
+    assert highlight_str(":root { --bg: #000; color: var(--fg); }\n", "css").contains("tok-key")
+    assert highlight_str("SELECT id FROM posts -- cmt\n", "sql").contains("data-lang=\"sql\"")
+    let diff = highlight_str("@@ -1 +1 @@\n-old\n+new\n", "diff")
+    assert diff.contains("tok-attr")
+    assert diff.contains("tok-del")
+    assert diff.contains("tok-add")
+}

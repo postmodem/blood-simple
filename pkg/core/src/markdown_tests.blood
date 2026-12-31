@@ -1,0 +1,166 @@
+namespace blood_simple.core
+
+priv fn default_md_opts() -> MarkdownOptions {
+    MarkdownOptions {
+        allow_raw_html: false,
+        origin: "https://example.com",
+        base_url: "https://example.com/blog",
+        base_path: "/blog",
+    }
+}
+
+test "renders headings toc deduplication and non-ascii fallback" {
+    let md = "# Hello World\n\n## Foo\n\n## Foo 2\n\n## Foo\n\n### ???\n\n### fn-1\n\nText[^1].\n\n[^1]: Note.\n"
+    let r = render_markdown(md, "post.md", 1, default_md_opts())?
+    assert r.toc.len() == 6
+    assert r.toc[0].id == "hello-world"
+    assert r.toc[1].id == "foo"
+    assert r.toc[2].id == "foo-2"
+    assert r.toc[3].id == "foo-3"
+    assert r.toc[4].id == "section"
+    assert r.toc[5].id == "fn-1-2"
+    assert r.html.contains("<h1 id=\"hello-world\">Hello World</h1>")
+    assert r.html.contains("<h3 id=\"fn-1-2\">fn-1</h3>")
+}
+
+test "renders gfm tables task lists strikethrough lists and blockquotes" {
+    let md = """
+> Quoted **bold** and *em* and ~~gone~~.
+
+- [ ] todo
+- [x] done
+
+| A | B | C |
+| :--- | :---: | ---: |
+| 1 | 2 |
+| 3 | 4 | 5 | 6 |
+"""
+    let r = render_markdown(md, "post.md", 1, default_md_opts())?
+    assert r.html.contains("<blockquote>")
+    assert r.html.contains("<strong>bold</strong>")
+    assert r.html.contains("<em>em</em>")
+    assert r.html.contains("<del>gone</del>")
+    assert r.html.contains("type=\"checkbox\" disabled")
+    assert r.html.contains("type=\"checkbox\" checked disabled")
+    assert r.html.contains("class=\"align-left\"")
+    assert r.html.contains("class=\"align-center\"")
+    assert r.html.contains("class=\"align-right\"")
+    assert r.html.contains("<td class=\"align-right\"></td>")
+    assert !r.html.contains(">6<")
+}
+
+test "renders footnotes in first-reference order with multi-ref and omits unused" {
+    let md = """
+First[^b], second[^a], repeat[^b], missing[^nope], bad[^x" onclick="y].
+
+[^a]: Alpha note.
+
+[^b]: Beta line one.
+
+    Beta paragraph two.
+
+[^unused]: Never rendered.
+"""
+    let r = render_markdown(md, "post.md", 1, default_md_opts())?
+    assert r.html.contains("href=\"#fn-b\" id=\"fnref-b\">1</a>")
+    assert r.html.contains("href=\"#fn-a\" id=\"fnref-a\">2</a>")
+    assert r.html.contains("href=\"#fn-b\" id=\"fnref-b-2\">1</a>")
+    assert r.html.contains("[^nope]")
+    assert r.html.contains("[^x&quot; onclick=&quot;y]")
+    assert !r.html.contains("Never rendered")
+    assert r.html.contains("<p>Beta paragraph two.</p>")
+    let pos_b = r.html.find("id=\"fn-b\"")?
+    let pos_a = r.html.find("id=\"fn-a\"")?
+    assert pos_b < pos_a
+}
+
+test "blocks raw html xss vectors and unsafe link or image urls" {
+    let md = """
+<script>alert(1)</script>
+
+<!-- raw comment -->
+
+<?xml pi ?>
+
+<![CDATA[x]]>
+
+[a](JaVaScRiPt:alert(1))
+[b](&#106;avascript:alert(1))
+[c](java&#x09;script:alert(1))
+[d][evil]
+<javascript:alert(1)>
+![svg](data:image/svg+xml;base64,PHN2Zz4=)
+![png](data:image/png;base64,iVBORw0KGgo=)
+
+[evil]: javascript:alert(2)
+"""
+    let r = render_markdown(md, "xss.md", 1, default_md_opts())?
+    assert !r.html.contains("<script>")
+    assert !r.html.contains("<!--")
+    assert !r.html.contains("<?xml")
+    assert !r.html.contains("<![CDATA[")
+    assert !r.html.contains("href=\"javascript:")
+    assert !r.html.contains("href=\"JaVaScRiPt:")
+    assert !r.html.contains("src=\"data:image/svg+xml")
+    assert r.html.contains("&lt;javascript:alert(1)&gt;")
+    assert r.html.contains("href=\"\"")
+    assert r.html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\"")
+}
+
+test "absolutizes feed urls at AST level without touching protocol-relative or code blocks" {
+    let md = """
+Read [post](/posts/a/), [prefixed](/blog/about/), [cdn](//cdn.example.net/x), ![pic](/img/a.png).
+
+```html
+<a href="/not-rewritten">code</a>
+```
+"""
+    let r = render_markdown(md, "feed.md", 1, default_md_opts())?
+    assert r.html.contains("href=\"/posts/a/\"")
+    assert r.feed_html.contains("href=\"https://example.com/blog/posts/a/\"")
+    assert r.feed_html.contains("href=\"https://example.com/blog/about/\"")
+    assert r.feed_html.contains("href=\"//cdn.example.net/x\"")
+    assert r.feed_html.contains("src=\"https://example.com/blog/img/a.png\"")
+    assert r.feed_html.contains("&quot;/not-rewritten&quot;")
+    assert !r.feed_html.contains("https://example.com/blog/not-rewritten")
+}
+
+test "enforces markdown block nesting limit and computes excerpt and reading time" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..70 {
+        deep.push_str("> ")
+    }
+    deep.push_str("deep\n")
+    let deep_str = std.text.from_utf8_lossy(deep.view_of())
+    let res = try render_markdown(deep_str, "deep.md", 1, default_md_opts())
+    match res {
+        .Err(e) => assert e.kind == .NestingLimit,
+        .Ok(_) => assert false,
+    }
+
+    let md = "# Title\n\nFirst paragraph with **bold** and footnote[^1].\n\n[^1]: Ignored.\n"
+    let r = render_markdown(md, "ex.md", 1, default_md_opts())?
+    assert r.excerpt == "First paragraph with bold and footnote."
+    assert r.words >= 6
+    assert r.reading_minutes == 1
+}
+
+test "handles pathological unmatched delimiters in linear time" {
+    let bad = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        bad.push_str("*a _b `c [d ~~e ")
+    }
+    let s = std.text.from_utf8_lossy(bad.view_of())
+    let r = render_markdown(s, "patho.md", 1, default_md_opts())?
+    assert r.html.starts_with("<p>")
+}
+
+test "markdown renderer never traps on arbitrary utf8" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.utf8(160)
+    let res = try render_markdown(raw, "fuzz.md", 1, default_md_opts())
+    match res {
+        .Ok(r) => assert r.reading_minutes >= 1,
+        .Err(e) => assert e.kind == .NestingLimit || e.kind == .BudgetExceeded,
+    }
+}
