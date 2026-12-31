@@ -1,0 +1,121 @@
+namespace blood_simple.core
+
+priv fn check_escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    escape_html_into(s, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn check_escape_xml(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    escape_xml_into(s, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "html escaping escapes all five characters" {
+    assert check_escape_html("<a href=\"x\" title='y'>a & b</a>") == "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;a &amp; b&lt;/a&gt;"
+    assert check_escape_html("plain text") == "plain text"
+}
+
+test "xml escaping strips forbidden control chars and escapes entities" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a")
+    raw.push_byte(0)
+    raw.push_byte(8)
+    raw.push_byte(11)
+    raw.push_byte(12)
+    raw.push_byte(31)
+    raw.push_str("\t\n<b]]>\"'&")
+    let s = std.bytes.Bytes.into_str(move raw)?
+    assert check_escape_xml(s) == "a\t\n&lt;b]]&gt;&quot;&apos;&amp;"
+}
+
+test "cdata encoding strips control chars and splits closing token" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("x")
+    raw.push_byte(7)
+    raw.push_str("a]]>b]]>c")
+    let s = std.bytes.Bytes.into_str(move raw)?
+    let out = std.bytes.Bytes.new()
+    encode_cdata_into(s, mut out)
+    assert std.bytes.Bytes.into_str(move out)? == "xa]]]]><![CDATA[>b]]]]><![CDATA[>c"
+}
+
+test "toml string escaping handles quotes backslashes newlines and controls" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("hi \"there\" \\ \n\t")
+    raw.push_byte(1)
+    let s = std.bytes.Bytes.into_str(move raw)?
+    assert escape_toml_string(s) == "\"hi \\\"there\\\" \\\\ \\n\\t\\u0001\""
+}
+
+test "slugify and is_valid_slug normalize ASCII cleanly" {
+    assert slugify("Hello, World! 2026") == "hello-world-2026"
+    assert slugify("  Blood---Lang  ") == "blood-lang"
+    assert slugify("!!!") == ""
+    assert is_valid_slug("hello-world-2026")
+    assert is_valid_slug("a")
+    assert !is_valid_slug("")
+    assert !is_valid_slug("-bad")
+    assert !is_valid_slug("bad-")
+    assert !is_valid_slug("bad--slug")
+    assert !is_valid_slug("Bad")
+    assert !is_valid_slug("../escape")
+}
+
+test "url allowlists block javascript vbscript controls and svg data URIs" {
+    assert is_safe_link_url("https://example.com/posts/a")
+    assert is_safe_link_url("http://127.0.0.1:8080/")
+    assert is_safe_link_url("mailto:hi@example.com")
+    assert is_safe_link_url("/about/")
+    assert is_safe_link_url("./rel/path?x=1#top")
+    assert is_safe_link_url("#heading-1")
+    assert !is_safe_link_url("")
+    assert !is_safe_link_url("javascript:alert(1)")
+    assert !is_safe_link_url("JaVaScRiPt:alert(1)")
+    assert !is_safe_link_url("java\tscript:alert(1)")
+    assert !is_safe_link_url("vbscript:msgbox(1)")
+    assert !is_safe_link_url("data:text/html,<script>alert(1)</script>")
+    assert !is_safe_link_url("file:///etc/passwd")
+    assert !is_safe_link_url("/\\evil.com")
+    assert !is_safe_link_url("\\evil.com")
+
+    assert is_safe_image_url("/img/photo.png")
+    assert is_safe_image_url("https://example.com/a.webp")
+    assert is_safe_image_url("data:image/png;base64,iVBORw0KGgo=")
+    assert is_safe_image_url("DATA:IMAGE/WEBP;BASE64,AAAA")
+    assert !is_safe_image_url("data:image/svg+xml;base64,PHN2Zz4=")
+    assert !is_safe_image_url("data:image/svg+xml,<svg onload=alert(1)>")
+    assert !is_safe_image_url("javascript:alert(1)")
+    assert !is_safe_image_url("/\\evil.com/a.png")
+}
+
+test "parse_base_url validates scheme host subpath and rejects userinfo query fragment" {
+    let p1 = parse_base_url("https://example.com/", "site.toml", 2)?
+    assert p1.origin == "https://example.com"
+    assert p1.base_url == "https://example.com"
+    assert p1.base_path == ""
+
+    let p2 = parse_base_url("https://example.com/blog///", "site.toml", 2)?
+    assert p2.origin == "https://example.com"
+    assert p2.base_url == "https://example.com/blog"
+    assert p2.base_path == "/blog"
+
+    let p3 = parse_base_url("http://[::1]:8080/", "cli", 0)?
+    assert p3.origin == "http://[::1]:8080"
+    assert p3.base_path == ""
+
+    assert (try parse_base_url("ftp://example.com", "site.toml", 1)).is_err()
+    assert (try parse_base_url("https://user:pass@example.com", "site.toml", 1)).is_err()
+    assert (try parse_base_url("https://example.com?q=1", "site.toml", 1)).is_err()
+    assert (try parse_base_url("https://example.com#frag", "site.toml", 1)).is_err()
+    assert (try parse_base_url("https://example.com/a b", "site.toml", 1)).is_err()
+}
+
+test "normalize_rel_path blocks traversal absolute and backslash" {
+    assert normalize_rel_path("./content//posts/", "site.toml", 1)? == "content/posts"
+    assert (try normalize_rel_path("/etc/passwd", "site.toml", 1)).is_err()
+    assert (try normalize_rel_path("../secret", "site.toml", 1)).is_err()
+    assert (try normalize_rel_path("a\\b", "site.toml", 1)).is_err()
+    assert (try normalize_rel_path(".", "site.toml", 1)).is_err()
+}

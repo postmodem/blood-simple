@@ -1,0 +1,723 @@
+namespace blood_simple.core
+
+priv const MAX_TPL_INCLUDE_DEPTH: u64 = 16
+priv const MAX_TPL_BLOCK_DEPTH: u64 = 64
+priv const MAX_TPL_STEPS: u64 = 1000000
+priv const MAX_TPL_OUTPUT_BYTES: u64 = 16777216
+
+priv struct TplField {
+    key: str,
+    value: TplVal,
+}
+
+priv enum TplVal {
+    None,
+    Bool(bool),
+    Int(i64),
+    Str(str),
+    List(Vec<TplVal>),
+    Obj { fields: Vec<TplField>, dynamic: bool },
+}
+
+priv struct TplTemplate {
+    name: str,
+    src: str,
+}
+
+priv struct TemplateStore {
+    overrides: Vec<TplTemplate>,
+}
+
+priv fn template_err(path: str, line: u64, msg: str) -> Error {
+    Error { kind: .Template, path: path.clone(), line, message: msg.clone() }
+}
+
+priv fn is_builtin_page_template(name: str) -> bool {
+    name == "home.html"
+        || name == "post.html"
+        || name == "page.html"
+        || name == "tags.html"
+        || name == "tag.html"
+        || name == "series.html"
+        || name == "404.html"
+}
+
+priv fn resolve_template_source(store: TemplateStore, raw_name: str, err_path: str, err_line: u64) -> (str, str) fails { Error } {
+    let norm = normalize_rel_path(raw_name, err_path, err_line)?
+    for ov in store.overrides {
+        if ov.name == norm {
+            return (norm, ov.src.clone())
+        }
+    }
+    if builtin_template(norm) is .Some(src) {
+        return (norm, src)
+    }
+    fail template_err(err_path, err_line, "template '$norm' not found")
+}
+
+priv fn validate_frontmatter_template(store: TemplateStore, raw_name: str, err_path: str, err_line: u64) -> str fails { Error } {
+    let norm = normalize_rel_path(raw_name, err_path, err_line)?
+    if norm == "base.html" || norm.starts_with("partials/") {
+        fail Error {
+            kind: .Frontmatter,
+            path: err_path.clone(),
+            line: err_line,
+            message: "frontmatter template cannot be 'base.html' or under 'partials/'",
+        }
+    }
+    for ov in store.overrides {
+        if ov.name == norm {
+            return norm
+        }
+    }
+    if is_builtin_page_template(norm) {
+        return norm
+    }
+    fail Error {
+        kind: .Frontmatter,
+        path: err_path.clone(),
+        line: err_line,
+        message: "frontmatter template '$norm' not found",
+    }
+}
+
+priv enum TplNode {
+    Text(str),
+    Var { path: Vec<str>, raw: bool, line: u64 },
+    If { negate: bool, path: Vec<str>, then_body: Vec<TplNode>, else_body: Vec<TplNode>, line: u64 },
+    For { item_name: str, list_path: Vec<str>, body: Vec<TplNode>, line: u64 },
+    Include { target: str, line: u64 },
+}
+
+priv enum TplTokKind {
+    Text(str),
+    Expr(str),
+    Tag(str),
+}
+
+priv struct TplTok {
+    kind: TplTokKind,
+    line: u64,
+}
+
+priv fn count_newlines_slice(b: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 10 {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn lex_template(src: str, path: str) -> Vec<TplTok> fails { Error } {
+    let b: [u8] = src
+    let toks: Vec<TplTok> = []
+    let i: u64 = 0
+    let line: u64 = 1
+    let text_start: u64 = 0
+    let text_line: u64 = 1
+    while i < b.len() {
+        if b[i] == 123 && i + 1 < b.len() && (b[i + 1] == 123 || b[i + 1] == 37 || b[i + 1] == 35) {
+            if i > text_start {
+                let txt = std.text.from_utf8_lossy(b[text_start..i])
+                toks.push(TplTok { kind: .Text(txt), line: text_line })
+            }
+            let open_ch = b[i + 1]
+            let start_line = line
+            if i + 2 < b.len() && b[i + 2] == 45 && (open_ch == 37 || open_ch == 123) {
+                fail template_err(path, start_line, "whitespace-trimming delimiters are unsupported in v0.1")
+            }
+            let inner_start = i + 2
+            let close_ch: u8 = if open_ch == 123 { 125u8 } else { open_ch }
+            let j = inner_start
+            let found = false
+            while j + 1 < b.len() {
+                if b[j] == close_ch && b[j + 1] == 125 {
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if !found {
+                fail template_err(path, start_line, "unterminated template delimiter")
+            }
+            if j > inner_start && b[j - 1] == 45 && (open_ch == 37 || open_ch == 123) {
+                fail template_err(path, start_line, "whitespace-trimming delimiters are unsupported in v0.1")
+            }
+            let inner = std.text.from_utf8_lossy(b[inner_start..j])
+            line += count_newlines_slice(b[i..j + 2])
+            if open_ch == 123 {
+                toks.push(TplTok { kind: .Expr(inner), line: start_line })
+            } else if open_ch == 37 {
+                toks.push(TplTok { kind: .Tag(inner), line: start_line })
+            }
+            i = j + 2
+            text_start = i
+            text_line = line
+        } else {
+            if b[i] == 10 {
+                line += 1
+            }
+            i += 1
+        }
+    }
+    if text_start < b.len() {
+        let txt = std.text.from_utf8_lossy(b[text_start..b.len()])
+        toks.push(TplTok { kind: .Text(txt), line: text_line })
+    }
+    toks
+}
+
+priv fn is_tpl_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() {
+        return false
+    }
+    if !((b[0] >= 97 && b[0] <= 122) || (b[0] >= 65 && b[0] <= 90) || b[0] == 95) {
+        return false
+    }
+    let i: u64 = 1
+    while i < b.len() {
+        let c = b[i]
+        if !(is_ascii_alnum(c) || c == 95) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0
+    while lo < b.len() && is_ascii_ws(b[lo]) {
+        lo += 1
+    }
+    let hi = b.len()
+    while hi > lo && is_ascii_ws(b[hi - 1]) {
+        hi -= 1
+    }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+priv fn split_first_ws_token(s: str) -> (str, str) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && !is_ascii_ws(b[i]) {
+        i += 1
+    }
+    let head = std.text.from_utf8_lossy(b[0..i])
+    let rest = if i < b.len() {
+        trim_ascii_ws(std.text.from_utf8_lossy(b[i..b.len()]))
+    } else {
+        ""
+    }
+    (head, rest)
+}
+
+priv fn parse_dotted_path(raw: str, path: str, line: u64) -> Vec<str> fails { Error } {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() {
+        fail template_err(path, line, "expected identifier path")
+    }
+    let parts = trimmed.split(".")
+    let out: Vec<str> = []
+    for p in parts {
+        if !is_tpl_ident(p) {
+            fail template_err(path, line, "invalid identifier '$p' in expression '$trimmed'")
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn parse_expr_tok(raw: str, path: str, line: u64) -> TplNode fails { Error } {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() {
+        fail template_err(path, line, "empty expression '{{ }}'")
+    }
+    let pipe_parts = trimmed.split("|")
+    if pipe_parts.len() > 2 {
+        fail template_err(path, line, "filter chains are unsupported in v0.1")
+    }
+    let is_raw = false
+    if pipe_parts.len() == 2 {
+        let flt = trim_ascii_ws(pipe_parts[1])
+        if flt != "raw" {
+            fail template_err(path, line, "unsupported filter '$flt' (only '| raw' is supported)")
+        }
+        is_raw = true
+    }
+    let dotted = parse_dotted_path(pipe_parts[0], path, line)?
+    TplNode.Var { path: move dotted, raw: is_raw, line }
+}
+
+priv fn parse_tpl_nodes(toks: Vec<TplTok>, mut idx: u64, path: str, stop_mode: u8, depth: u64) -> (Vec<TplNode>, u8) fails { Error } {
+    // stop_mode: 0 = EOF, 1 = inside if (stops on else=1 or endif=2), 2 = inside else (stops on endif=2), 3 = inside for (stops on endfor=3)
+    let nodes: Vec<TplNode> = []
+    while idx < toks.len() {
+        let tok = toks[idx]
+        idx += 1
+        match tok.kind {
+            .Text(s) => nodes.push(.Text(s.clone())),
+            .Expr(e) => nodes.push(parse_expr_tok(e, path, tok.line)?),
+            .Tag(raw_tag) => {
+                let tag = trim_ascii_ws(raw_tag)
+                if tag == "else" {
+                    if stop_mode == 1 {
+                        return (move nodes, 1)
+                    }
+                    fail template_err(path, tok.line, "unexpected '{% else %}'")
+                }
+                if tag == "endif" {
+                    if stop_mode == 1 || stop_mode == 2 {
+                        return (move nodes, 2)
+                    }
+                    fail template_err(path, tok.line, "unexpected '{% endif %}'")
+                }
+                if tag == "endfor" {
+                    if stop_mode == 3 {
+                        return (move nodes, 3)
+                    }
+                    fail template_err(path, tok.line, "unexpected '{% endfor %}'")
+                }
+                let kw_pair = split_first_ws_token(tag)
+                let kw = kw_pair.0
+                let rest = kw_pair.1
+                if kw == "elif" || (kw == "else" && split_first_ws_token(rest).0 == "if") {
+                    fail template_err(path, tok.line, "elif / else if is unsupported in v0.1")
+                }
+                if kw == "if" {
+                    if rest.is_empty() {
+                        fail template_err(path, tok.line, "expected condition after 'if'")
+                    }
+                    if depth >= MAX_TPL_BLOCK_DEPTH {
+                        fail Error {
+                            kind: .NestingLimit,
+                            path: path.clone(),
+                            line: tok.line,
+                            message: "template block nesting exceeds limit (64)",
+                        }
+                    }
+                    let cb: [u8] = rest
+                    let negate = !cb.is_empty() && cb[0] == 33
+                    let expr_part = if negate {
+                        trim_ascii_ws(std.text.from_utf8_lossy(cb[1..cb.len()]))
+                    } else {
+                        rest
+                    }
+                    let cond_path = parse_dotted_path(expr_part, path, tok.line)?
+                    let then_res = parse_tpl_nodes(toks, mut idx, path, 1, depth + 1)?
+                    let else_body: Vec<TplNode> = []
+                    if then_res.1 == 1 {
+                        let else_res = parse_tpl_nodes(toks, mut idx, path, 2, depth + 1)?
+                        if else_res.1 != 2 {
+                            fail template_err(path, tok.line, "unterminated '{% if %}' block")
+                        }
+                        else_body = else_res.0
+                    } else if then_res.1 != 2 {
+                        fail template_err(path, tok.line, "unterminated '{% if %}' block")
+                    }
+                    nodes.push(.If {
+                        negate,
+                        path: move cond_path,
+                        then_body: then_res.0,
+                        else_body: move else_body,
+                        line: tok.line,
+                    })
+                } else if kw == "for" {
+                    if depth >= MAX_TPL_BLOCK_DEPTH {
+                        fail Error {
+                            kind: .NestingLimit,
+                            path: path.clone(),
+                            line: tok.line,
+                            message: "template block nesting exceeds limit (64)",
+                        }
+                    }
+                    let item_pair = split_first_ws_token(rest)
+                    let item_name = item_pair.0
+                    let after_item = item_pair.1
+                    let in_pair = split_first_ws_token(after_item)
+                    if in_pair.0 != "in" || in_pair.1.is_empty() {
+                        fail template_err(path, tok.line, "malformed '{% for %}' tag (expected '{% for item in list %}')")
+                    }
+                    if !is_tpl_ident(item_name) {
+                        fail template_err(path, tok.line, "invalid loop variable name '$item_name'")
+                    }
+                    let list_path = parse_dotted_path(in_pair.1, path, tok.line)?
+                    let body_res = parse_tpl_nodes(toks, mut idx, path, 3, depth + 1)?
+                    if body_res.1 != 3 {
+                        fail template_err(path, tok.line, "unterminated '{% for %}' block")
+                    }
+                    nodes.push(.For {
+                        item_name,
+                        list_path: move list_path,
+                        body: body_res.0,
+                        line: tok.line,
+                    })
+                } else if kw == "include" {
+                    let ab: [u8] = rest
+                    if ab.len() < 2 || ab[0] != 34 || ab[ab.len() - 1] != 34 {
+                        fail template_err(path, tok.line, "include target must be a double-quoted string literal")
+                    }
+                    let target = std.text.from_utf8_lossy(ab[1..ab.len() - 1])
+                    nodes.push(.Include { target, line: tok.line })
+                } else {
+                    fail template_err(path, tok.line, "unsupported template tag '{% $tag %}'")
+                }
+            }
+        }
+    }
+    (move nodes, 0)
+}
+
+priv struct EvalContext {
+    scopes: Vec<Vec<TplField>>,
+    include_stack: Vec<str>,
+    parsed_cache: std.Map<str, Vec<TplNode>>,
+    steps: u64,
+    max_steps: u64,
+    max_output_bytes: u64,
+}
+
+priv fn eval_step(mut ctx: EvalContext, path: str, line: u64) fails { Error } {
+    ctx.steps += 1
+    if ctx.steps > ctx.max_steps {
+        fail Error {
+            kind: .BudgetExceeded,
+            path: path.clone(),
+            line,
+            message: "template evaluation budget exceeded",
+        }
+    }
+}
+
+priv fn is_truthy(v: TplVal) -> bool {
+    match v {
+        .None => false,
+        .Bool(b) => b,
+        .Int(n) => n != 0,
+        .Str(s) => !s.is_empty(),
+        .List(xs) => !xs.is_empty(),
+        .Obj { .. } => true,
+    }
+}
+
+priv fn write_var_val(val: TplVal, raw: bool, path: str, line: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if raw {
+        match val {
+            .Str(s) => out.push_str(s),
+            _ => fail template_err(path, line, "'| raw' requires a string value"),
+        }
+    } else {
+        match val {
+            .Str(s) => escape_html_into(s, mut out),
+            .Int(n) => out.push_i64(n),
+            .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            .None => fail template_err(path, line, "cannot interpolate absent (None) value without an if guard"),
+            _ => fail template_err(path, line, "cannot interpolate non-scalar value"),
+        }
+    }
+}
+
+priv fn eval_var_in_val(
+    v: TplVal,
+    segments: Vec<str>,
+    seg_idx: u64,
+    raw: bool,
+    path: str,
+    line: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if seg_idx >= segments.len() {
+        write_var_val(v, raw, path, line, mut out)?
+        return
+    }
+    let seg = segments[seg_idx]
+    match v {
+        .Obj { fields, dynamic } => {
+            for f in fields {
+                if f.key == seg {
+                    eval_var_in_val(f.value, segments, seg_idx + 1, raw, path, line, mut out)?
+                    return
+                }
+            }
+            if dynamic {
+                write_var_val(TplVal.None, raw, path, line, mut out)?
+            } else {
+                fail template_err(path, line, "unknown field '$seg'")
+            }
+        }
+        .None => write_var_val(TplVal.None, raw, path, line, mut out)?,
+        _ => fail template_err(path, line, "cannot access field '$seg' on non-object value"),
+    }
+}
+
+priv fn eval_var_into(
+    scopes: Vec<Vec<TplField>>,
+    segments: Vec<str>,
+    raw: bool,
+    path: str,
+    line: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if segments.is_empty() {
+        fail template_err(path, line, "empty expression path")
+    }
+    let root_name = segments[0]
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        for f in scopes[i] {
+            if f.key == root_name {
+                eval_var_in_val(f.value, segments, 1, raw, path, line, mut out)?
+                return
+            }
+        }
+    }
+    fail template_err(path, line, "undefined variable '$root_name'")
+}
+
+priv fn eval_truthy_in_val(
+    v: TplVal,
+    segments: Vec<str>,
+    seg_idx: u64,
+    path: str,
+    line: u64,
+) -> bool fails { Error } {
+    if seg_idx >= segments.len() {
+        return is_truthy(v)
+    }
+    let seg = segments[seg_idx]
+    match v {
+        .Obj { fields, dynamic } => {
+            for f in fields {
+                if f.key == seg {
+                    return eval_truthy_in_val(f.value, segments, seg_idx + 1, path, line)?
+                }
+            }
+            if dynamic {
+                false
+            } else {
+                fail template_err(path, line, "unknown field '$seg'")
+            }
+        }
+        .None => false,
+        _ => fail template_err(path, line, "cannot access field '$seg' on non-object value"),
+    }
+}
+
+priv fn eval_truthy(scopes: Vec<Vec<TplField>>, segments: Vec<str>, path: str, line: u64) -> bool fails { Error } {
+    if segments.is_empty() {
+        fail template_err(path, line, "empty expression path")
+    }
+    let root_name = segments[0]
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        for f in scopes[i] {
+            if f.key == root_name {
+                return eval_truthy_in_val(f.value, segments, 1, path, line)?
+            }
+        }
+    }
+    fail template_err(path, line, "undefined variable '$root_name'")
+}
+
+priv fn eval_list_in_val(
+    v: TplVal,
+    segments: Vec<str>,
+    seg_idx: u64,
+    path: str,
+    line: u64,
+) -> Vec<TplVal> fails { Error } {
+    if seg_idx >= segments.len() {
+        match v {
+            .List(items) => return items.clone(),
+            _ => fail template_err(path, line, "for-loop target must be a list"),
+        }
+    }
+    let seg = segments[seg_idx]
+    match v {
+        .Obj { fields, dynamic } => {
+            for f in fields {
+                if f.key == seg {
+                    return eval_list_in_val(f.value, segments, seg_idx + 1, path, line)?
+                }
+            }
+            if dynamic {
+                fail template_err(path, line, "for-loop target must be a list")
+            } else {
+                fail template_err(path, line, "unknown field '$seg'")
+            }
+        }
+        .None => fail template_err(path, line, "for-loop target must be a list"),
+        _ => fail template_err(path, line, "cannot access field '$seg' on non-object value"),
+    }
+}
+
+priv fn eval_list_clone(scopes: Vec<Vec<TplField>>, segments: Vec<str>, path: str, line: u64) -> Vec<TplVal> fails { Error } {
+    if segments.is_empty() {
+        fail template_err(path, line, "empty expression path")
+    }
+    let root_name = segments[0]
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        for f in scopes[i] {
+            if f.key == root_name {
+                return eval_list_in_val(f.value, segments, 1, path, line)?
+            }
+        }
+    }
+    fail template_err(path, line, "undefined variable '$root_name'")
+}
+
+priv fn load_parsed_template(
+    store: TemplateStore,
+    raw_name: str,
+    err_path: str,
+    err_line: u64,
+    mut ctx: EvalContext,
+) -> (str, Vec<TplNode>) fails { Error } {
+    let norm = normalize_rel_path(raw_name, err_path, err_line)?
+    if ctx.parsed_cache.lookup_str(norm) is .Some(cached) {
+        return (norm, move cached)
+    }
+    let resolved = resolve_template_source(store, norm, err_path, err_line)?
+    let toks = lex_template(resolved.1, resolved.0)?
+    let idx: u64 = 0
+    let ast = parse_tpl_nodes(toks, mut idx, resolved.0, 0, 0)?
+    ctx.parsed_cache.put(resolved.0.clone(), ast.0.clone())
+    (resolved.0, ast.0)
+}
+
+priv fn render_nodes(store: TemplateStore, nodes: Vec<TplNode>, path: str, mut ctx: EvalContext, mut out: std.bytes.Bytes) fails { Error } {
+    for node in nodes {
+        eval_step(mut ctx, path, 1)?
+        match node {
+            .Text(s) => {
+                out.push_str(s)
+                if out.len() > ctx.max_output_bytes {
+                    fail Error { kind: .BudgetExceeded, path: path.clone(), line: 1, message: "template output exceeds limit" }
+                }
+            }
+            .Var { path: segs, raw, line } => {
+                eval_var_into(ctx.scopes, segs, raw, path, line, mut out)?
+                if out.len() > ctx.max_output_bytes {
+                    fail Error { kind: .BudgetExceeded, path: path.clone(), line, message: "template output exceeds limit" }
+                }
+            }
+            .If { negate, path: segs, then_body, else_body, line } => {
+                let cond = eval_truthy(ctx.scopes, segs, path, line)?
+                let take_then = if negate { !cond } else { cond }
+                if take_then {
+                    render_nodes(store, then_body, path, mut ctx, mut out)?
+                } else if !else_body.is_empty() {
+                    render_nodes(store, else_body, path, mut ctx, mut out)?
+                }
+            }
+            .For { item_name, list_path, body, line } => {
+                let items = eval_list_clone(ctx.scopes, list_path, path, line)?
+                let total = items.len()
+                let idx: u64 = 0
+                for item in move items {
+                    eval_step(mut ctx, path, line)?
+                    let loop_obj = TplVal.Obj {
+                        fields: [
+                            TplField { key: "index", value: .Int((idx + 1).to_i64()) },
+                            TplField { key: "index0", value: .Int(idx.to_i64()) },
+                            TplField { key: "first", value: .Bool(idx == 0) },
+                            TplField { key: "last", value: .Bool(idx + 1 == total) },
+                        ],
+                        dynamic: false,
+                    }
+                    let frame: Vec<TplField> = [
+                        TplField { key: item_name.clone(), value: move item },
+                        TplField { key: "loop", value: move loop_obj },
+                    ]
+                    ctx.scopes.push(move frame)
+                    let res = try render_nodes(store, body, path, mut ctx, mut out)
+                    ctx.scopes.truncate(ctx.scopes.len() - 1)
+                    res?
+                    idx += 1
+                }
+            }
+            .Include { target, line } => {
+                if ctx.include_stack.len() >= MAX_TPL_INCLUDE_DEPTH {
+                    fail template_err(path, line, "template include depth exceeds limit (16)")
+                }
+                let loaded = load_parsed_template(store, target, path, line, mut ctx)?
+                for active in ctx.include_stack {
+                    if active == loaded.0 {
+                        fail template_err(path, line, "template include cycle detected involving '${loaded.0}'")
+                    }
+                }
+                ctx.include_stack.push(loaded.0.clone())
+                let res = try render_nodes(store, loaded.1, loaded.0, mut ctx, mut out)
+                ctx.include_stack.truncate(ctx.include_stack.len() - 1)
+                res?
+            }
+        }
+    }
+}
+
+priv fn render_template_with_budget(
+    store: TemplateStore,
+    template_name: str,
+    move root_fields: Vec<TplField>,
+    max_steps: u64,
+    max_output_bytes: u64,
+) -> str fails { Error } {
+    let ctx = EvalContext {
+        scopes: [move root_fields],
+        include_stack: [],
+        parsed_cache: std.Map.new(),
+        steps: 0,
+        max_steps,
+        max_output_bytes,
+    }
+    let loaded = load_parsed_template(store, template_name, template_name, 1, mut ctx)?
+    ctx.include_stack.push(loaded.0.clone())
+    let out = std.bytes.Bytes.with_capacity(512)
+    render_nodes(store, loaded.1, loaded.0, mut ctx, mut out)?
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn render_template(store: TemplateStore, template_name: str, move root_fields: Vec<TplField>) -> str fails { Error } {
+    render_template_with_budget(store, template_name, move root_fields, MAX_TPL_STEPS, MAX_TPL_OUTPUT_BYTES)?
+}
+
+priv fn toml_value_to_tpl(v: TomlValue) -> TplVal {
+    match v {
+        .Str(s) => .Str(s.clone()),
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Date(d) => match d {
+            .DateOnly(date) => .Str(std.time.format_date(date)),
+            .Instant(_) => .Str(format_post_date_rfc3339(d)),
+        },
+        .Array(items) => {
+            let xs: Vec<TplVal> = []
+            for it in items {
+                xs.push(toml_value_to_tpl(it))
+            }
+            .List(move xs)
+        }
+    }
+}
+
+priv fn extra_to_tpl(entries: Vec<ExtraEntry>) -> TplVal {
+    let fields: Vec<TplField> = []
+    for e in entries {
+        fields.push(TplField { key: e.key.clone(), value: toml_value_to_tpl(e.value) })
+    }
+    TplVal.Obj { fields: move fields, dynamic: true }
+}

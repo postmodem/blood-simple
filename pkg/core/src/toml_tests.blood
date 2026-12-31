@@ -1,0 +1,199 @@
+namespace blood_simple.core
+
+test "parses full site.toml with nav and extra" {
+    let raw = """
+# comment
+title = "Signal & Noise"
+description = "Notes on compilers."
+base_url = "https://example.com/blog/"
+language = "en"
+author = "Alex"
+posts_dir = "_posts"
+pages_dir = "pages"
+output_dir = "public"
+allow_raw_html = false
+generate_atom = true
+generate_rss = false
+generate_sitemap = true
+feed_limit = 10
+
+[[nav]]
+label = "Posts"
+href = "/"
+
+[[nav]]
+label = "About"
+href = "/about/"
+
+[extra]
+theme = "noir"
+year = 2026
+tags = ["a", "b"]
+"""
+    let cfg = parse_site_config(raw, .None)?
+    assert cfg.title == "Signal & Noise"
+    assert cfg.origin == "https://example.com"
+    assert cfg.base_url == "https://example.com/blog"
+    assert cfg.base_path == "/blog"
+    assert cfg.posts_dir == "_posts"
+    assert cfg.pages_dir == "pages"
+    assert cfg.output_dir == "public"
+    assert !cfg.generate_rss
+    assert cfg.feed_limit == 10
+    assert cfg.nav.len() == 2
+    assert cfg.nav[0].label == "Posts"
+    assert cfg.nav[1].href == "/about/"
+    assert cfg.extra.len() == 3
+    assert cfg.extra[0].key == "tags"
+    assert cfg.extra[1].key == "theme"
+    assert cfg.extra[2].key == "year"
+}
+
+test "rejects duplicate keys unknown keys bad nav urls and overlapping dirs" {
+    let dup = "title = \"a\"\ntitle = \"b\"\nbase_url = \"https://example.com\"\n"
+    assert (try parse_site_config(dup, .None)).is_err()
+
+    let unk = "title = \"a\"\nbase_url = \"https://example.com\"\ntypo = 1\n"
+    assert (try parse_site_config(unk, .None)).is_err()
+
+    let bad_nav = "title = \"a\"\nbase_url = \"https://example.com\"\n[[nav]]\nlabel = \"x\"\nhref = \"javascript:alert(1)\"\n"
+    assert (try parse_site_config(bad_nav, .None)).is_err()
+
+    let overlap = "title = \"a\"\nbase_url = \"https://example.com\"\nposts_dir = \"content\"\npages_dir = \"content/sub\"\n"
+    assert (try parse_site_config(overlap, .None)).is_err()
+
+    let neg_limit = "title = \"a\"\nbase_url = \"https://example.com\"\nfeed_limit = -1\n"
+    assert (try parse_site_config(neg_limit, .None)).is_err()
+
+    let subtable = "title = \"a\"\nbase_url = \"https://example.com\"\n[extra.nested]\nx = 1\n"
+    assert (try parse_site_config(subtable, .None)).is_err()
+}
+
+test "parses dates rfc3339 multiline strings escapes and integers" {
+    let raw = "a = 1_000\nb = -42\nc = 2026-01-15\nd = 2026-01-15T23:30:00-05:00\ne = \"line\\n\\u0041\"\nf = 'raw\\n'\ng = \"\"\"\nhello\nworld\"\"\"\nh = '''\nlit\n'''\n"
+    let doc = parse_toml_doc(raw, "test.toml", 1)?
+    assert doc.root.entries.len() == 8
+    match doc.root.entries[0].value { .Int(v) => assert v == 1000, _ => assert false }
+    match doc.root.entries[1].value { .Int(v) => assert v == -42, _ => assert false }
+    match doc.root.entries[2].value {
+        .Date(d) => {
+            assert format_post_date_ymd(d) == "2026-01-15"
+            assert format_post_date_rfc3339(d) == "2026-01-15T00:00:00Z"
+            assert format_post_date_rfc822(d) == "Thu, 15 Jan 2026 00:00:00 +0000"
+        }
+        _ => assert false,
+    }
+    match doc.root.entries[3].value {
+        .Date(d) => {
+            assert format_post_date_ymd(d) == "2026-01-16"
+            assert format_post_date_rfc3339(d) == "2026-01-16T04:30:00Z"
+            assert format_post_date_rfc822(d) == "Fri, 16 Jan 2026 04:30:00 +0000"
+        }
+        _ => assert false,
+    }
+    match doc.root.entries[4].value { .Str(s) => assert s == "line\nA", _ => assert false }
+    match doc.root.entries[5].value { .Str(s) => assert s == "raw\\n", _ => assert false }
+    match doc.root.entries[6].value { .Str(s) => assert s == "hello\nworld", _ => assert false }
+    match doc.root.entries[7].value { .Str(s) => assert s == "lit\n", _ => assert false }
+}
+
+test "rejects surrogates invalid dates floats inline tables dotted keys and deep nesting" {
+    assert (try parse_toml_doc("s = \"\\uD800\"\n", "t.toml", 1)).is_err()
+    assert (try parse_toml_doc("d = 2026-02-30\n", "t.toml", 1)).is_err()
+    assert (try parse_toml_doc("d = 12:34:56\n", "t.toml", 1)).is_err()
+    assert (try parse_toml_doc("f = 3.14\n", "t.toml", 1)).is_err()
+    assert (try parse_toml_doc("t = { a = 1 }\n", "t.toml", 1)).is_err()
+    assert (try parse_toml_doc("a.b = 1\n", "t.toml", 1)).is_err()
+    assert (try parse_toml_doc("n = 99999999999999999999999\n", "t.toml", 1)).is_err()
+
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("a = ")
+    for _ in 0..35 {
+        deep.push_byte(91)
+    }
+    for _ in 0..35 {
+        deep.push_byte(93)
+    }
+    let deep_str = std.bytes.Bytes.into_str(move deep)?
+    let res = try parse_toml_doc(deep_str, "t.toml", 1)
+    match res {
+        .Err(e) => assert e.kind == .NestingLimit,
+        .Ok(_) => assert false,
+    }
+}
+
+test "split_frontmatter handles BOM CRLF and detects missing delimiters" {
+    let raw = "\u{FEFF}+++\r\ntitle = \"Hello\"\r\n+++\r\n# Body\r\n"
+    let sp = split_frontmatter(raw, "post.md")?
+    assert sp.toml_src == "title = \"Hello\"\n"
+    assert sp.body_md == "# Body\n"
+    assert sp.body_start_line == 4
+
+    assert (try split_frontmatter("# no frontmatter", "a.md")).is_err()
+    assert (try split_frontmatter("+++\ntitle = \"unclosed\"\n", "a.md")).is_err()
+}
+
+test "post_date_cmp orders dates and UTC instants accurately" {
+    let d1 = PostDate.DateOnly(std.time.parse_date("2026-01-15")?)
+    let d2 = PostDate.Instant(std.time.utc(std.time.parse_rfc3339("2026-01-15T12:00:00Z")?))
+    let d3 = PostDate.DateOnly(std.time.parse_date("2026-01-16")?)
+    assert post_date_cmp(d1, d2) == .Less
+    assert post_date_cmp(d2, d3) == .Less
+    assert post_date_cmp(d2, d2) == .Equal
+}
+
+test "toml parser never traps on arbitrary utf8" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.utf8(128)
+    let _ = try parse_toml_doc(raw, "fuzz.toml", 1)
+    let _ = try split_frontmatter(raw, "fuzz.md")
+    let eh = check_escape_html(raw)
+    assert !eh.contains("<")
+    let ex = check_escape_xml(raw)
+    assert !ex.contains("<")
+    let et = escape_toml_string(raw)
+    assert et.len() >= 2
+    let sl = slugify(raw)
+    assert sl.is_empty() || is_valid_slug(sl)
+}
+
+test "toml handles b/f escapes multiline trimming 4-5 quotes and rejects control chars and negative utc years" {
+    let raw = "esc = \"\\b\\f\"\nml = \"\"\"\nhello \\\n   world\"\"\"\"\"\nlit = '''a'''''\n"
+    let doc = parse_toml_doc(raw, "ext.toml", 1)?
+    match doc.root.entries[0].value {
+        .Str(s) => {
+            let b: [u8] = s
+            assert b.len() == 2 && b[0] == 8 && b[1] == 12
+        }
+        _ => assert false,
+    }
+    match doc.root.entries[1].value {
+        .Str(s) => assert s == "hello world\"\"",
+        _ => assert false,
+    }
+    match doc.root.entries[2].value {
+        .Str(s) => assert s == "a''",
+        _ => assert false,
+    }
+    // Control char inside multiline array comment rejected
+    let ctrl_arr = std.bytes.Bytes.new()
+    ctrl_arr.push_str("a = [\n  # bad")
+    ctrl_arr.push_byte(7)
+    ctrl_arr.push_str("\n  1\n]\n")
+    let ctrl_str = std.bytes.Bytes.into_str(move ctrl_arr)?
+    assert (try parse_toml_doc(ctrl_str, "ctrl.toml", 1)).is_err()
+
+    // Negative UTC-normalized year rejected
+    assert (try parse_toml_doc("d = 0000-01-01T00:00:00+05:00\n", "yr.toml", 1)).is_err()
+
+    // Redefined [extra] and [nav]/[[nav]] conflict rejected
+    assert (try parse_site_config("title = \"a\"\nbase_url = \"https://example.com\"\n[extra]\na = 1\n[extra]\nb = 2\n", .None)).is_err()
+    assert (try parse_site_config("title = \"a\"\nbase_url = \"https://example.com\"\n[nav]\na = 1\n[[nav]]\nlabel = \"x\"\nhref = \"/\"\n", .None)).is_err()
+
+    // Accurate line numbers on missing [[nav]].href
+    let missing_href = "title = \"a\"\nbase_url = \"https://example.com\"\n\n[[nav]]\nlabel = \"Home\"\n"
+    match (try parse_site_config(missing_href, .None)) {
+        .Err(e) => assert e.line == 4,
+        .Ok(_) => assert false,
+    }
+}

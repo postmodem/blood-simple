@@ -1,0 +1,209 @@
+namespace blood_simple
+
+priv fn today_utc_ymd() -> str needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    std.time.format_date(dt.date)
+}
+
+priv fn run_init(dir: str, force: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let clean_dir = strip_trailing_slashes(dir)
+    if !clean_dir.starts_with("/") {
+        check_no_symlink_in_rel_components(".", clean_dir, "target directory") catch {
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                return 1
+            }
+        }
+    }
+    let st_res = try std.sys.Fs.stat(clean_dir)
+    match st_res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                std.sys.Stdio.eprintln("$clean_dir: refusing to initialize through symlink")
+                return 1
+            }
+            if st.kind != .Dir {
+                std.sys.Stdio.eprintln("$clean_dir: target exists and is not a directory")
+                return 1
+            }
+            if !force {
+                let entries = std.sys.Fs.list(clean_dir) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("$clean_dir: failed to list target directory: $err")
+                        return 1
+                    }
+                }
+                if !entries.is_empty() {
+                    std.sys.Stdio.eprintln("$clean_dir: directory is not empty (pass --force to overwrite starter files)")
+                    return 1
+                }
+            }
+        }
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                std.sys.Stdio.eprintln("$clean_dir: failed to inspect target directory: $err")
+                return 1
+            }
+            std.sys.Fs.make_dir_all(clean_dir) catch {
+                mk_err => {
+                    std.sys.Stdio.eprintln("$clean_dir: failed to create directory: $mk_err")
+                    return 1
+                }
+            }
+        }
+    }
+
+    let date_ymd = today_utc_ymd()
+    let post_rel = "content/posts/${date_ymd}-hello-world.md"
+    let files: Vec<(str, str)> = [
+        ("site.toml", blood_simple.core.starter_site_toml()),
+        (post_rel.clone(), blood_simple.core.starter_hello_post_md(date_ymd)),
+        ("content/about.md", blood_simple.core.starter_about_md()),
+        ("static/tokens.css", blood_simple.core.starter_tokens_css()),
+        ("static/style.css", blood_simple.core.starter_style_css()),
+        ("templates/partials/head.html", blood_simple.core.starter_head_html()),
+    ]
+    for f in files {
+        write_file_under_root(clean_dir, f.0, f.1) catch {
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                return 1
+            }
+        }
+    }
+    std.sys.Stdio.write_out("Initialized blood-simple site in $clean_dir (starter post: $post_rel)\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv struct NewOptions {
+    root: str,
+    title: str,
+    is_page: bool,
+    slug: Option<str>,
+    draft: bool,
+    series: Option<str>,
+    tags: Option<str>,
+}
+
+priv fn run_new(opts: NewOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if opts.title.trim().is_empty() {
+        std.sys.Stdio.eprintln("new: title must not be empty")
+        return 1
+    }
+    let clean_root = strip_trailing_slashes(opts.root)
+    let cfg_path = std.path.join(clean_root, "site.toml")
+    let raw_cfg = read_bounded_utf8(cfg_path, blood_simple.core.MAX_TEXT_FILE_BYTES) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let layout = blood_simple.core.read_layout_config(raw_cfg) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let slug = if opts.slug is .Some(s) {
+        s.clone()
+    } else {
+        blood_simple.core.slugify(opts.title)
+    }
+    if !blood_simple.core.is_valid_slug(slug) {
+        std.sys.Stdio.eprintln("new: invalid or empty slug '$slug'")
+        return 1
+    }
+    if opts.is_page && blood_simple.core.is_reserved_page_slug(slug) {
+        std.sys.Stdio.eprintln("new: page slug '$slug' is reserved")
+        return 1
+    }
+
+    let date_ymd = today_utc_ymd()
+    let target_rel = if opts.is_page { layout.pages_dir } else { layout.posts_dir }
+    let label = if opts.is_page { "pages_dir" } else { "posts_dir" }
+    check_no_symlink_in_rel_components(clean_root, target_rel, label) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+
+    let target_dir = std.path.join(clean_root, target_rel)
+    let file_name = if opts.is_page { "$slug.md" } else { "${date_ymd}-${slug}.md" }
+    let target_path = std.path.join(target_dir, file_name)
+
+    let abs_root = norm_abs(clean_root) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let abs_target_dir = norm_abs(target_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let abs_target_path = norm_abs(target_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    if !is_component_ancestor_or_eq(abs_root, abs_target_dir) || !is_component_ancestor_or_eq(abs_target_dir, abs_target_path) {
+        std.sys.Stdio.eprintln("$target_path: target escapes $label")
+        return 1
+    }
+
+    let fm = std.bytes.Bytes.new()
+    fm.push_str("+++\n")
+    fm.push_str("title = ")
+    fm.push_str(blood_simple.core.escape_toml_string(opts.title))
+    fm.push_byte(10)
+    if !opts.is_page {
+        fm.push_str("date = ")
+        fm.push_str(date_ymd)
+        fm.push_byte(10)
+    }
+    if opts.draft {
+        fm.push_str("draft = true\n")
+    }
+    if opts.series is .Some(ser) {
+        if !ser.trim().is_empty() && !opts.is_page {
+            fm.push_str("series = ")
+            fm.push_str(blood_simple.core.escape_toml_string(ser))
+            fm.push_byte(10)
+        }
+    }
+    if opts.tags is .Some(csv) {
+        if !opts.is_page {
+            let parts = csv.split(",")
+            let clean_tags: Vec<str> = []
+            for p in parts {
+                let tp = p.trim()
+                if !tp.is_empty() {
+                    clean_tags.push(blood_simple.core.escape_toml_string(tp))
+                }
+            }
+            if !clean_tags.is_empty() {
+                fm.push_str("tags = [")
+                fm.push_str(std.text.join(clean_tags, ", "))
+                fm.push_str("]\n")
+            }
+        }
+    }
+    fm.push_str("+++\n\n")
+
+    write_file_create_new(target_path, fm.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("Created $target_path\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

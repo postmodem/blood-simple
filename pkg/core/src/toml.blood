@@ -1,0 +1,1087 @@
+namespace blood_simple.core
+
+priv const MAX_TOML_NESTING: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum PostDate {
+    DateOnly(std.time.Date),
+    Instant(std.time.DateTime),
+}
+
+priv fn post_date_to_datetime(d: PostDate) -> std.time.DateTime {
+    match d {
+        .DateOnly(date) => std.time.DateTime {
+            date,
+            time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 },
+        },
+        .Instant(dt) => dt,
+    }
+}
+
+priv fn post_date_cmp(a: PostDate, b: PostDate) -> std.Ordering {
+    let da = post_date_to_datetime(a)
+    let db = post_date_to_datetime(b)
+    let days_a = std.time.days_from_civil(da.date)
+    let days_b = std.time.days_from_civil(db.date)
+    if days_a < days_b {
+        return .Less
+    }
+    if days_a > days_b {
+        return .Greater
+    }
+    let ha: u8 = da.time.hour
+    let hb: u8 = db.time.hour
+    let ma: u8 = da.time.minute
+    let mb: u8 = db.time.minute
+    let sa: u8 = da.time.second
+    let sb: u8 = db.time.second
+    let sec_a: u64 = ha.to_u64() * 3600 + ma.to_u64() * 60 + sa.to_u64()
+    let sec_b: u64 = hb.to_u64() * 3600 + mb.to_u64() * 60 + sb.to_u64()
+    if sec_a < sec_b {
+        return .Less
+    }
+    if sec_a > sec_b {
+        return .Greater
+    }
+    let na: u32 = da.time.nano
+    let nb: u32 = db.time.nano
+    if na < nb {
+        .Less
+    } else if na > nb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn format_post_date_ymd(d: PostDate) -> str {
+    let dt = post_date_to_datetime(d)
+    std.time.format_date(dt.date)
+}
+
+priv fn format_post_date_rfc3339(d: PostDate) -> str {
+    std.time.format_datetime_utc(post_date_to_datetime(d))
+}
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(48 + (v / 10))
+    out.push_byte(48 + (v % 10))
+}
+
+priv fn push_four_digits_year(mut out: std.bytes.Bytes, year: i32) {
+    let y = if year < 0 { 0u64 } else { year.to_u64() }
+    if y < 1000 {
+        out.push_byte(48 + ((y / 1000) % 10).to_u8())
+        out.push_byte(48 + ((y / 100) % 10).to_u8())
+        out.push_byte(48 + ((y / 10) % 10).to_u8())
+        out.push_byte(48 + (y % 10).to_u8())
+    } else {
+        out.push_u64(y)
+    }
+}
+
+priv fn format_post_date_rfc822(d: PostDate) -> str {
+    let dt = post_date_to_datetime(d)
+    let wd = std.time.weekday_short(std.time.weekday(dt.date))
+    let mo = std.time.month_short(dt.date.month)
+    let day_u8: u8 = dt.date.day
+    let h_u8: u8 = dt.time.hour
+    let m_u8: u8 = dt.time.minute
+    let s_u8: u8 = dt.time.second
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str(wd)
+    out.push_str(", ")
+    push_two_digits(mut out, day_u8)
+    out.push_byte(32)
+    out.push_str(mo)
+    out.push_byte(32)
+    push_four_digits_year(mut out, dt.date.year)
+    out.push_byte(32)
+    push_two_digits(mut out, h_u8)
+    out.push_byte(58)
+    push_two_digits(mut out, m_u8)
+    out.push_byte(58)
+    push_two_digits(mut out, s_u8)
+    out.push_str(" +0000")
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "Thu, 01 Jan 1970 00:00:00 +0000"
+    }
+}
+
+priv enum TomlValue {
+    Str(str),
+    Bool(bool),
+    Int(i64),
+    Date(PostDate),
+    Array(Vec<TomlValue>),
+}
+
+priv struct TomlEntry {
+    key: str,
+    line: u64,
+    value: TomlValue,
+}
+
+priv struct TomlTable {
+    line: u64,
+    entries: Vec<TomlEntry>,
+}
+
+priv struct TomlNamedTable {
+    name: str,
+    line: u64,
+    table: TomlTable,
+}
+
+priv struct TomlArrayTable {
+    name: str,
+    line: u64,
+    tables: Vec<TomlTable>,
+}
+
+priv struct TomlDoc {
+    root: TomlTable,
+    tables: Vec<TomlNamedTable>,
+    array_tables: Vec<TomlArrayTable>,
+}
+
+priv struct TomlParser {
+    path: str,
+    src: str,
+    pos: u64,
+    line: u64,
+}
+
+priv fn toml_err(path: str, line: u64, msg: str) -> Error {
+    Error { kind: .Toml, path: path.clone(), line, message: msg.clone() }
+}
+
+priv fn table_has_key(t: TomlTable, key: str) -> bool {
+    for e in t.entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn table_insert_unique(mut t: TomlTable, path: str, key: str, line: u64, move value: TomlValue) fails { Error } {
+    if table_has_key(t, key) {
+        fail toml_err(path, line, "duplicate key '$key'")
+    }
+    t.entries.push(TomlEntry { key: key.clone(), line, value })
+}
+
+priv fn skip_ws(mut p: TomlParser) {
+    let b: [u8] = p.src
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        if c == 32 || c == 9 {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_ws_and_comments_multiline(mut p: TomlParser) fails { Error } {
+    let b: [u8] = p.src
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        if c == 32 || c == 9 {
+            p.pos += 1
+        } else if c == 10 {
+            p.pos += 1
+            p.line += 1
+        } else if c == 35 {
+            p.pos += 1
+            while p.pos < b.len() && b[p.pos] != 10 {
+                let ch = b[p.pos]
+                if (ch < 32 && ch != 9) || ch == 127 {
+                    fail toml_err(p.path, p.line, "control character in comment")
+                }
+                p.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn expect_eol_or_comment(mut p: TomlParser) fails { Error } {
+    skip_ws(mut p)
+    let b: [u8] = p.src
+    if p.pos >= b.len() {
+        return
+    }
+    let c = b[p.pos]
+    if c == 35 {
+        while p.pos < b.len() && b[p.pos] != 10 {
+            let ch = b[p.pos]
+            if (ch < 32 && ch != 9) || ch == 127 {
+                fail toml_err(p.path, p.line, "control character in comment")
+            }
+            p.pos += 1
+        }
+        if p.pos < b.len() && b[p.pos] == 10 {
+            p.pos += 1
+            p.line += 1
+        }
+        return
+    }
+    if c == 10 {
+        p.pos += 1
+        p.line += 1
+        return
+    }
+    fail toml_err(p.path, p.line, "unexpected trailing token on line")
+}
+
+priv fn is_bare_key_byte(c: u8) -> bool {
+    is_ascii_alnum(c) || c == 45 || c == 95
+}
+
+priv fn parse_hex_nibble(c: u8) -> Option<u32> {
+    if c >= 48 && c <= 57 {
+        .Some((c - 48).to_u32())
+    } else if c >= 65 && c <= 70 {
+        .Some((c - 55).to_u32())
+    } else if c >= 97 && c <= 102 {
+        .Some((c - 87).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_escape(mut p: TomlParser, mut out: std.bytes.Bytes) fails { Error } {
+    let b: [u8] = p.src
+    if p.pos >= b.len() {
+        fail toml_err(p.path, p.line, "unterminated escape sequence")
+    }
+    let c = b[p.pos]
+    p.pos += 1
+    if c == 34 {
+        out.push_byte(34)
+    } else if c == 92 {
+        out.push_byte(92)
+    } else if c == 110 {
+        out.push_byte(10)
+    } else if c == 114 {
+        out.push_byte(13)
+    } else if c == 116 {
+        out.push_byte(9)
+    } else if c == 98 {
+        out.push_byte(8)
+    } else if c == 102 {
+        out.push_byte(12)
+    } else if c == 117 {
+        if p.pos + 4 > b.len() {
+            fail toml_err(p.path, p.line, "incomplete \\uXXXX escape")
+        }
+        let cp: u32 = 0u32
+        let k: u64 = 0
+        while k < 4 {
+            let .Some(nib) = parse_hex_nibble(b[p.pos + k]) else {
+                fail toml_err(p.path, p.line, "invalid hex digit in \\uXXXX escape")
+            }
+            cp = (cp << 4) | nib
+            k += 1
+        }
+        p.pos += 4
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            fail toml_err(p.path, p.line, "UTF-16 surrogate code point in \\uXXXX escape is forbidden")
+        }
+        push_utf8_codepoint(mut out, cp)
+    } else {
+        fail toml_err(p.path, p.line, "unsupported escape sequence in TOML string")
+    }
+}
+
+priv fn parse_basic_string(mut p: TomlParser) -> str fails { Error } {
+    let b: [u8] = p.src
+    let start_line = p.line
+    if p.pos + 2 < b.len() && b[p.pos] == 34 && b[p.pos + 1] == 34 && b[p.pos + 2] == 34 {
+        p.pos += 3
+        if p.pos < b.len() && b[p.pos] == 10 {
+            p.pos += 1
+            p.line += 1
+        }
+        let out = std.bytes.Bytes.new()
+        while p.pos < b.len() {
+            let c = b[p.pos]
+            if c == 34 {
+                let qcount: u64 = 0
+                while p.pos + qcount < b.len() && b[p.pos + qcount] == 34 {
+                    qcount += 1
+                }
+                if qcount >= 3 && qcount <= 5 {
+                    let extra = qcount - 3
+                    let k: u64 = 0
+                    while k < extra {
+                        out.push_byte(34)
+                        k += 1
+                    }
+                    p.pos += qcount
+                    return std.bytes.Bytes.into_str(move out) catch {
+                        std.Malformed { .. } => fail toml_err(p.path, start_line, "invalid UTF-8 in string")
+                    }
+                }
+                if qcount > 5 {
+                    fail toml_err(p.path, p.line, "too many consecutive quotes in multiline string")
+                }
+                out.push_byte(34)
+                p.pos += 1
+            } else if c == 92 {
+                p.pos += 1
+                let scan = p.pos
+                while scan < b.len() && (b[scan] == 32 || b[scan] == 9) {
+                    scan += 1
+                }
+                if scan < b.len() && b[scan] == 10 {
+                    p.pos = scan + 1
+                    p.line += 1
+                    while p.pos < b.len() {
+                        let w = b[p.pos]
+                        if w == 32 || w == 9 {
+                            p.pos += 1
+                        } else if w == 10 {
+                            p.pos += 1
+                            p.line += 1
+                        } else {
+                            break
+                        }
+                    }
+                } else {
+                    parse_escape(mut p, mut out)?
+                }
+            } else if c == 10 {
+                out.push_byte(10)
+                p.pos += 1
+                p.line += 1
+            } else if (c < 32 && c != 9) || c == 127 {
+                fail toml_err(p.path, p.line, "unescaped control character in multiline string")
+            } else {
+                out.push_byte(c)
+                p.pos += 1
+            }
+        }
+        fail toml_err(p.path, start_line, "unterminated multiline basic string")
+    }
+
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        if c == 34 {
+            p.pos += 1
+            return std.bytes.Bytes.into_str(move out) catch {
+                std.Malformed { .. } => fail toml_err(p.path, start_line, "invalid UTF-8 in string")
+            }
+        }
+        if c == 92 {
+            p.pos += 1
+            parse_escape(mut p, mut out)?
+        } else if c == 10 || (c < 32 && c != 9) || c == 127 {
+            fail toml_err(p.path, p.line, "unescaped control character or newline in string")
+        } else {
+            out.push_byte(c)
+            p.pos += 1
+        }
+    }
+    fail toml_err(p.path, start_line, "unterminated basic string")
+}
+
+priv fn parse_literal_string(mut p: TomlParser) -> str fails { Error } {
+    let b: [u8] = p.src
+    let start_line = p.line
+    if p.pos + 2 < b.len() && b[p.pos] == 39 && b[p.pos + 1] == 39 && b[p.pos + 2] == 39 {
+        p.pos += 3
+        if p.pos < b.len() && b[p.pos] == 10 {
+            p.pos += 1
+            p.line += 1
+        }
+        let out = std.bytes.Bytes.new()
+        while p.pos < b.len() {
+            let c = b[p.pos]
+            if c == 39 {
+                let qcount: u64 = 0
+                while p.pos + qcount < b.len() && b[p.pos + qcount] == 39 {
+                    qcount += 1
+                }
+                if qcount >= 3 && qcount <= 5 {
+                    let extra = qcount - 3
+                    let k: u64 = 0
+                    while k < extra {
+                        out.push_byte(39)
+                        k += 1
+                    }
+                    p.pos += qcount
+                    return std.bytes.Bytes.into_str(move out) catch {
+                        std.Malformed { .. } => fail toml_err(p.path, start_line, "invalid UTF-8 in literal string")
+                    }
+                }
+                if qcount > 5 {
+                    fail toml_err(p.path, p.line, "too many consecutive quotes in multiline literal string")
+                }
+                out.push_byte(39)
+                p.pos += 1
+            } else if c == 10 {
+                out.push_byte(10)
+                p.pos += 1
+                p.line += 1
+            } else if (c < 32 && c != 9) || c == 127 {
+                fail toml_err(p.path, p.line, "unescaped control character in multiline literal string")
+            } else {
+                out.push_byte(c)
+                p.pos += 1
+            }
+        }
+        fail toml_err(p.path, start_line, "unterminated multiline literal string")
+    }
+
+    p.pos += 1
+    let start = p.pos
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        if c == 39 {
+            let res = std.text.from_utf8_slice(b[start..p.pos]) catch {
+                std.Malformed { .. } => fail toml_err(p.path, start_line, "invalid UTF-8 in literal string")
+            }
+            p.pos += 1
+            return res
+        }
+        if c == 10 || (c < 32 && c != 9) || c == 127 {
+            fail toml_err(p.path, p.line, "unescaped control character or newline in literal string")
+        }
+        p.pos += 1
+    }
+    fail toml_err(p.path, start_line, "unterminated literal string")
+}
+
+priv fn parse_key(mut p: TomlParser) -> str fails { Error } {
+    let b: [u8] = p.src
+    if p.pos >= b.len() {
+        fail toml_err(p.path, p.line, "expected key")
+    }
+    let c = b[p.pos]
+    if c == 34 {
+        if p.pos + 2 < b.len() && b[p.pos + 1] == 34 && b[p.pos + 2] == 34 {
+            fail toml_err(p.path, p.line, "multiline strings are not valid keys")
+        }
+        return parse_basic_string(mut p)?
+    }
+    if c == 39 {
+        if p.pos + 2 < b.len() && b[p.pos + 1] == 39 && b[p.pos + 2] == 39 {
+            fail toml_err(p.path, p.line, "multiline strings are not valid keys")
+        }
+        return parse_literal_string(mut p)?
+    }
+    let start = p.pos
+    while p.pos < b.len() && is_bare_key_byte(b[p.pos]) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail toml_err(p.path, p.line, "invalid key")
+    }
+    std.text.from_utf8_slice(b[start..p.pos]) catch {
+        std.Malformed { .. } => fail toml_err(p.path, p.line, "invalid UTF-8 in key")
+    }
+}
+
+priv fn parse_toml_int(raw: str, path: str, line: u64) -> i64 fails { Error } {
+    let b: [u8] = raw
+    if b.is_empty() {
+        fail toml_err(path, line, "empty integer")
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let idx: u64 = 0
+    if b[0] == 43 || b[0] == 45 {
+        if b[0] == 45 {
+            out.push_byte(45)
+        }
+        idx = 1
+    }
+    if idx >= b.len() {
+        fail toml_err(path, line, "invalid integer literal '$raw'")
+    }
+    if b[idx] == 95 || b[b.len() - 1] == 95 {
+        fail toml_err(path, line, "invalid underscore placement in integer '$raw'")
+    }
+    if b.len() - idx > 1 && b[idx] == 48 {
+        fail toml_err(path, line, "leading zeros or non-decimal integer prefix unsupported in '$raw'")
+    }
+    let prev_us = false
+    let digits: u64 = 0
+    while idx < b.len() {
+        let c = b[idx]
+        if c >= 48 && c <= 57 {
+            out.push_byte(c)
+            prev_us = false
+            digits += 1
+        } else if c == 95 {
+            if prev_us {
+                fail toml_err(path, line, "consecutive underscores in integer '$raw'")
+            }
+            prev_us = true
+        } else {
+            fail toml_err(path, line, "unsupported integer or float syntax '$raw'")
+        }
+        idx += 1
+    }
+    if digits == 0 {
+        fail toml_err(path, line, "invalid integer literal '$raw'")
+    }
+    let cleaned = std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => fail toml_err(path, line, "invalid integer")
+    }
+    std.num.parse_i64(cleaned) catch {
+        std.Malformed { .. } => fail toml_err(path, line, "invalid integer literal '$raw'")
+        std.Overflow { .. } => fail toml_err(path, line, "integer overflow in '$raw'")
+    }
+}
+
+priv fn parse_bare_scalar(mut p: TomlParser) -> TomlValue fails { Error } {
+    let b: [u8] = p.src
+    let start = p.pos
+    let line = p.line
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        if c == 32 || c == 9 || c == 10 || c == 44 || c == 93 || c == 35 {
+            break
+        }
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail toml_err(p.path, line, "expected value")
+    }
+    let tok = std.text.from_utf8_slice(b[start..p.pos]) catch {
+        std.Malformed { .. } => fail toml_err(p.path, line, "invalid UTF-8 in value")
+    }
+    if tok == "true" {
+        return .Bool(true)
+    }
+    if tok == "false" {
+        return .Bool(false)
+    }
+    let tb: [u8] = tok
+    if tb.len() == 10 && tb[4] == 45 && tb[7] == 45 {
+        let d = std.time.parse_date(tok) catch {
+            std.Malformed { .. } => fail toml_err(p.path, line, "invalid ISO date '$tok'")
+        }
+        if d.year < 0 || d.year > 9999 {
+            fail toml_err(p.path, line, "date year out of range 0000..=9999: '$tok'")
+        }
+        return .Date(.DateOnly(d))
+    }
+    if tb.len() > 10 && tb[4] == 45 && tb[7] == 45 && (tb[10] == 84 || tb[10] == 116) {
+        let ts = std.time.parse_rfc3339(tok) catch {
+            std.Malformed { .. } => fail toml_err(p.path, line, "invalid RFC 3339 timestamp '$tok'")
+        }
+        let dt = std.time.utc(ts)
+        if dt.date.year < 0 || dt.date.year > 9999 {
+            fail toml_err(p.path, line, "UTC-normalized timestamp year out of range 0000..=9999: '$tok'")
+        }
+        return .Date(.Instant(dt))
+    }
+    if tok.contains(":") {
+        fail toml_err(p.path, line, "local times without a date are unsupported: '$tok'")
+    }
+    let n = parse_toml_int(tok, p.path, line)?
+    .Int(n)
+}
+
+priv fn parse_value(mut p: TomlParser, depth: u64) -> TomlValue fails { Error } {
+    if depth > MAX_TOML_NESTING {
+        fail Error {
+            kind: .NestingLimit,
+            path: p.path.clone(),
+            line: p.line,
+            message: "TOML container nesting exceeds limit (32)",
+        }
+    }
+    skip_ws(mut p)
+    let b: [u8] = p.src
+    if p.pos >= b.len() {
+        fail toml_err(p.path, p.line, "expected value")
+    }
+    let c = b[p.pos]
+    if c == 34 {
+        return .Str(parse_basic_string(mut p)?)
+    }
+    if c == 39 {
+        return .Str(parse_literal_string(mut p)?)
+    }
+    if c == 123 {
+        fail toml_err(p.path, p.line, "inline tables are unsupported in v0.1")
+    }
+    if c == 91 {
+        let start_line = p.line
+        p.pos += 1
+        let items: Vec<TomlValue> = []
+        while true {
+            skip_ws_and_comments_multiline(mut p)?
+            if p.pos >= b.len() {
+                fail toml_err(p.path, start_line, "unterminated array")
+            }
+            if b[p.pos] == 93 {
+                p.pos += 1
+                return .Array(move items)
+            }
+            let item = parse_value(mut p, depth + 1)?
+            items.push(move item)
+            skip_ws_and_comments_multiline(mut p)?
+            if p.pos >= b.len() {
+                fail toml_err(p.path, start_line, "unterminated array")
+            }
+            if b[p.pos] == 44 {
+                p.pos += 1
+                continue
+            }
+            if b[p.pos] == 93 {
+                p.pos += 1
+                return .Array(move items)
+            }
+            fail toml_err(p.path, p.line, "expected ',' or ']' in array")
+        }
+    }
+    parse_bare_scalar(mut p)?
+}
+
+@derive(Copy, Eq)
+priv enum SectionTarget {
+    Root,
+    Named(u64),
+    ArrayTable { group_idx: u64, elem_idx: u64 },
+}
+
+priv fn find_named_table(tables: Vec<TomlNamedTable>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < tables.len() {
+        if tables[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_array_table(groups: Vec<TomlArrayTable>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < groups.len() {
+        if groups[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_toml_doc(raw: str, path: str, start_line: u64) -> TomlDoc fails { Error } {
+    if raw.len() > MAX_TEXT_FILE_BYTES {
+        fail Error {
+            kind: .BudgetExceeded,
+            path: path.clone(),
+            line: start_line,
+            message: "TOML input exceeds 16 MiB limit",
+        }
+    }
+    let src = strip_bom_and_normalize_lf(raw)
+    let p = TomlParser { path: path.clone(), src, pos: 0, line: start_line }
+    let doc = TomlDoc {
+        root: TomlTable { line: start_line, entries: [] },
+        tables: [],
+        array_tables: [],
+    }
+    let target = SectionTarget.Root
+    let b: [u8] = p.src
+
+    while p.pos < b.len() {
+        skip_ws(mut p)
+        if p.pos >= b.len() {
+            break
+        }
+        let c = b[p.pos]
+        if c == 10 {
+            p.pos += 1
+            p.line += 1
+            continue
+        }
+        if c == 35 {
+            expect_eol_or_comment(mut p)?
+            continue
+        }
+        if c == 91 {
+            let hdr_line = p.line
+            let is_aot = p.pos + 1 < b.len() && b[p.pos + 1] == 91
+            p.pos += if is_aot { 2 } else { 1 }
+            skip_ws(mut p)
+            let name = parse_key(mut p)?
+            skip_ws(mut p)
+            if p.pos < b.len() && b[p.pos] == 46 {
+                fail toml_err(p.path, hdr_line, "nested subtables are unsupported in v0.1")
+            }
+            if is_aot {
+                if p.pos + 1 >= b.len() || b[p.pos] != 93 || b[p.pos + 1] != 93 {
+                    fail toml_err(p.path, hdr_line, "expected ']]' to close array-of-tables header")
+                }
+                p.pos += 2
+                expect_eol_or_comment(mut p)?
+                if find_named_table(doc.tables, name).is_some() || table_has_key(doc.root, name) {
+                    fail toml_err(p.path, hdr_line, "cannot redefine '$name' as array of tables")
+                }
+                if find_array_table(doc.array_tables, name) is .Some(gidx) {
+                    let eidx = doc.array_tables[gidx].tables.len()
+                    doc.array_tables[gidx].tables.push(TomlTable { line: hdr_line, entries: [] })
+                    target = .ArrayTable { group_idx: gidx, elem_idx: eidx }
+                } else {
+                    let gidx = doc.array_tables.len()
+                    let first: Vec<TomlTable> = [TomlTable { line: hdr_line, entries: [] }]
+                    doc.array_tables.push(TomlArrayTable { name, line: hdr_line, tables: move first })
+                    target = .ArrayTable { group_idx: gidx, elem_idx: 0 }
+                }
+            } else {
+                if p.pos >= b.len() || b[p.pos] != 93 {
+                    fail toml_err(p.path, hdr_line, "expected ']' to close table header")
+                }
+                p.pos += 1
+                expect_eol_or_comment(mut p)?
+                if find_named_table(doc.tables, name).is_some()
+                    || find_array_table(doc.array_tables, name).is_some()
+                    || table_has_key(doc.root, name)
+                {
+                    fail toml_err(p.path, hdr_line, "duplicate table header '[$name]'")
+                }
+                let tidx = doc.tables.len()
+                doc.tables.push(TomlNamedTable { name, line: hdr_line, table: TomlTable { line: hdr_line, entries: [] } })
+                target = .Named(tidx)
+            }
+            continue
+        }
+
+        let entry_line = p.line
+        let key = parse_key(mut p)?
+        skip_ws(mut p)
+        if p.pos < b.len() && b[p.pos] == 46 {
+            fail toml_err(p.path, entry_line, "dotted keys are unsupported in v0.1")
+        }
+        if p.pos >= b.len() || b[p.pos] != 61 {
+            fail toml_err(p.path, entry_line, "expected '=' after key '$key'")
+        }
+        p.pos += 1
+        let val = parse_value(mut p, 1)?
+        expect_eol_or_comment(mut p)?
+
+        match target {
+            .Root => {
+                if find_named_table(doc.tables, key).is_some() || find_array_table(doc.array_tables, key).is_some() {
+                    fail toml_err(p.path, entry_line, "duplicate key '$key'")
+                }
+                table_insert_unique(mut doc.root, p.path, key, entry_line, move val)?
+            }
+            .Named(tidx) => {
+                table_insert_unique(mut doc.tables[tidx].table, p.path, key, entry_line, move val)?
+            }
+            .ArrayTable { group_idx, elem_idx } => {
+                table_insert_unique(mut doc.array_tables[group_idx].tables[elem_idx], p.path, key, entry_line, move val)?
+            }
+        }
+    }
+    doc
+}
+
+priv struct FrontmatterSplit {
+    toml_src: str,
+    body_md: str,
+    body_start_line: u64,
+}
+
+priv fn is_plus_fence_line(line: [u8]) -> bool {
+    if line.len() < 3 || line[0] != 43 || line[1] != 43 || line[2] != 43 {
+        return false
+    }
+    let i: u64 = 3
+    while i < line.len() {
+        if line[i] != 32 && line[i] != 9 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn split_frontmatter(raw: str, path: str) -> FrontmatterSplit fails { Error } {
+    if raw.len() > MAX_TEXT_FILE_BYTES {
+        fail Error {
+            kind: .BudgetExceeded,
+            path: path.clone(),
+            line: 1,
+            message: "content file exceeds 16 MiB limit",
+        }
+    }
+    let src = strip_bom_and_normalize_lf(raw)
+    let b: [u8] = src
+    let at: u64 = 0
+    if at >= b.len() {
+        fail Error { kind: .Frontmatter, path: path.clone(), line: 1, message: "missing +++ frontmatter delimiter" }
+    }
+    let first_start = at
+    let first_end = std.bytes.next_line(b, mut at)
+    if !is_plus_fence_line(b[first_start..first_end]) {
+        fail Error { kind: .Frontmatter, path: path.clone(), line: 1, message: "content file must start with +++ frontmatter delimiter" }
+    }
+    let toml_start = at
+    let line_no: u64 = 2
+    while at < b.len() {
+        let lstart = at
+        let lend = std.bytes.next_line(b, mut at)
+        if is_plus_fence_line(b[lstart..lend]) {
+            let toml_src = std.text.from_utf8_slice(b[toml_start..lstart]) catch {
+                std.Malformed { .. } => fail Error { kind: .InvalidUtf8, path: path.clone(), line: line_no, message: "invalid UTF-8" }
+            }
+            let body_md = std.text.from_utf8_slice(b[at..b.len()]) catch {
+                std.Malformed { .. } => fail Error { kind: .InvalidUtf8, path: path.clone(), line: line_no + 1, message: "invalid UTF-8" }
+            }
+            return FrontmatterSplit { toml_src, body_md, body_start_line: line_no + 1 }
+        }
+        line_no += 1
+    }
+    fail Error { kind: .Frontmatter, path: path.clone(), line: 1, message: "unterminated +++ frontmatter block" }
+}
+
+priv struct NavItem {
+    label: str,
+    href: str,
+}
+
+priv struct ExtraEntry {
+    key: str,
+    value: TomlValue,
+}
+
+priv struct SiteConfig {
+    title: str,
+    description: str,
+    origin: str,
+    base_url: str,
+    base_path: str,
+    language: str,
+    author: str,
+    posts_dir: str,
+    pages_dir: str,
+    output_dir: str,
+    allow_raw_html: bool,
+    generate_atom: bool,
+    generate_rss: bool,
+    generate_sitemap: bool,
+    feed_limit: u64,
+    nav: Vec<NavItem>,
+    extra: Vec<ExtraEntry>,
+}
+
+priv fn expect_str(val: TomlValue, path: str, line: u64, field: str) -> str fails { Error } {
+    match val {
+        .Str(s) => s.clone(),
+        _ => fail Error { kind: .Config, path: path.clone(), line, message: "field '$field' must be a string" },
+    }
+}
+
+priv fn expect_bool(val: TomlValue, path: str, line: u64, field: str) -> bool fails { Error } {
+    match val {
+        .Bool(v) => v,
+        _ => fail Error { kind: .Config, path: path.clone(), line, message: "field '$field' must be a boolean" },
+    }
+}
+
+priv fn expect_int(val: TomlValue, path: str, line: u64, field: str) -> i64 fails { Error } {
+    match val {
+        .Int(v) => v,
+        _ => fail Error { kind: .Config, path: path.clone(), line, message: "field '$field' must be an integer" },
+    }
+}
+
+priv fn parse_extra_table(t: TomlTable, path: str, err_kind: Error.Kind) -> Vec<ExtraEntry> fails { Error } {
+    let out: Vec<ExtraEntry> = []
+    for e in t.entries {
+        if e.value is .Array(items) {
+            for item in items {
+                if item is .Array(_) {
+                    fail Error { kind: err_kind, path: path.clone(), line: e.line, message: "nested arrays in [extra] are unsupported" }
+                }
+            }
+        }
+        out.push(ExtraEntry { key: e.key.clone(), value: e.value.clone() })
+    }
+    out.sort_by { (a: ExtraEntry, b: ExtraEntry) -> std.Ordering => std.bytes.cmp(a.key, b.key) }
+    out
+}
+
+priv fn is_dir_prefix(parent: str, child: str) -> bool {
+    if parent == child {
+        return true
+    }
+    let pb: [u8] = parent
+    let cb: [u8] = child
+    if cb.len() <= pb.len() {
+        return false
+    }
+    if cb[pb.len()] != 47 {
+        return false
+    }
+    let i: u64 = 0
+    while i < pb.len() {
+        if pb[i] != cb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_site_config(raw_toml: str, base_url_override: Option<str>) -> SiteConfig fails { Error } {
+    let path = "site.toml"
+    let doc = parse_toml_doc(raw_toml, path, 1)?
+    let title: Option<str> = .None
+    let description = ""
+    let base_url_raw: Option<str> = .None
+    let base_url_line: u64 = 1
+    let language = "en"
+    let author = ""
+    let posts_dir = "content/posts"
+    let posts_dir_line: u64 = 1
+    let pages_dir = "content"
+    let pages_dir_line: u64 = 1
+    let output_dir = "dist"
+    let allow_raw_html = false
+    let generate_atom = true
+    let generate_rss = true
+    let generate_sitemap = true
+    let feed_limit: u64 = 20
+
+    for e in doc.root.entries {
+        if e.key == "title" {
+            let v = expect_str(e.value, path, e.line, "title")?
+            if v.trim().is_empty() {
+                fail Error { kind: .Config, path, line: e.line, message: "title must not be empty" }
+            }
+            title = .Some(move v)
+        } else if e.key == "description" {
+            description = expect_str(e.value, path, e.line, "description")?
+        } else if e.key == "base_url" {
+            base_url_raw = .Some(expect_str(e.value, path, e.line, "base_url")?)
+            base_url_line = e.line
+        } else if e.key == "language" {
+            language = expect_str(e.value, path, e.line, "language")?
+        } else if e.key == "author" {
+            author = expect_str(e.value, path, e.line, "author")?
+        } else if e.key == "posts_dir" {
+            let raw_dir = expect_str(e.value, path, e.line, "posts_dir")?
+            posts_dir = normalize_rel_path(raw_dir, path, e.line)?
+            posts_dir_line = e.line
+        } else if e.key == "pages_dir" {
+            let raw_dir = expect_str(e.value, path, e.line, "pages_dir")?
+            pages_dir = normalize_rel_path(raw_dir, path, e.line)?
+            pages_dir_line = e.line
+        } else if e.key == "output_dir" {
+            let raw_dir = expect_str(e.value, path, e.line, "output_dir")?
+            output_dir = normalize_rel_path(raw_dir, path, e.line)?
+        } else if e.key == "allow_raw_html" {
+            allow_raw_html = expect_bool(e.value, path, e.line, "allow_raw_html")?
+        } else if e.key == "generate_atom" {
+            generate_atom = expect_bool(e.value, path, e.line, "generate_atom")?
+        } else if e.key == "generate_rss" {
+            generate_rss = expect_bool(e.value, path, e.line, "generate_rss")?
+        } else if e.key == "generate_sitemap" {
+            generate_sitemap = expect_bool(e.value, path, e.line, "generate_sitemap")?
+        } else if e.key == "feed_limit" {
+            let n = expect_int(e.value, path, e.line, "feed_limit")?
+            if n < 0 {
+                fail Error { kind: .Config, path, line: e.line, message: "feed_limit must be >= 0" }
+            }
+            feed_limit = n.to_u64()
+        } else {
+            fail Error { kind: .Config, path, line: e.line, message: "unknown key '${e.key}' in site.toml" }
+        }
+    }
+
+    let .Some(final_title) = title else {
+        fail Error { kind: .Config, path, line: 1, message: "missing required key 'title'" }
+    }
+    let .Some(cfg_base_url) = base_url_raw else {
+        fail Error { kind: .Config, path, line: 1, message: "missing required key 'base_url'" }
+    }
+    let cfg_base = parse_base_url(cfg_base_url, path, base_url_line)?
+    let effective_base = if base_url_override is .Some(ov) {
+        parse_base_url(ov, "cli:--base-url", 0)?
+    } else {
+        move cfg_base
+    }
+
+    if is_dir_prefix(posts_dir, pages_dir) {
+        let err_line = if pages_dir_line > 1 { pages_dir_line } else { posts_dir_line }
+        fail Error { kind: .Config, path, line: err_line, message: "pages_dir ('$pages_dir') must not equal or sit inside posts_dir ('$posts_dir')" }
+    }
+
+    let extra: Vec<ExtraEntry> = []
+    for nt in doc.tables {
+        if nt.name == "extra" {
+            extra = parse_extra_table(nt.table, path, .Config)?
+        } else {
+            fail Error { kind: .Config, path, line: nt.line, message: "unknown table '[${nt.name}]' in site.toml" }
+        }
+    }
+
+    let nav: Vec<NavItem> = []
+    for aot in doc.array_tables {
+        if aot.name != "nav" {
+            fail Error { kind: .Config, path, line: aot.line, message: "unknown array-of-tables '[[${aot.name}]]' in site.toml" }
+        }
+        for tbl in aot.tables {
+            let label: Option<str> = .None
+            let href: Option<str> = .None
+            for e in tbl.entries {
+                if e.key == "label" {
+                    let v = expect_str(e.value, path, e.line, "nav.label")?
+                    if v.trim().is_empty() {
+                        fail Error { kind: .Config, path, line: e.line, message: "nav.label must not be empty" }
+                    }
+                    label = .Some(move v)
+                } else if e.key == "href" {
+                    let v = expect_str(e.value, path, e.line, "nav.href")?
+                    if !is_safe_link_url(v) {
+                        fail Error { kind: .Config, path, line: e.line, message: "unsafe or empty URL in nav.href" }
+                    }
+                    href = .Some(move v)
+                } else {
+                    fail Error { kind: .Config, path, line: e.line, message: "unknown key '${e.key}' in [[nav]]" }
+                }
+            }
+            let .Some(lbl) = label else {
+                fail Error { kind: .Config, path, line: tbl.line, message: "missing required 'label' in [[nav]]" }
+            }
+            let .Some(hr) = href else {
+                fail Error { kind: .Config, path, line: tbl.line, message: "missing required 'href' in [[nav]]" }
+            }
+            nav.push(NavItem { label: move lbl, href: move hr })
+        }
+    }
+
+    SiteConfig {
+        title: move final_title,
+        description,
+        origin: effective_base.origin,
+        base_url: effective_base.base_url,
+        base_path: effective_base.base_path,
+        language,
+        author,
+        posts_dir,
+        pages_dir,
+        output_dir,
+        allow_raw_html,
+        generate_atom,
+        generate_rss,
+        generate_sitemap,
+        feed_limit,
+        nav: move nav,
+        extra: move extra,
+    }
+}

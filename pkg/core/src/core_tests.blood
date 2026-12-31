@@ -13,25 +13,44 @@ test "rejects empty site config" {
     match res {
         .Err(e) => {
             assert e.kind == .Config
-            assert std.text.show(e) == "site.toml:1: empty site.toml"
+            assert std.text.show(e) == "site.toml:1: missing required key 'title'"
         }
         .Ok(_) => assert false,
     }
 }
 
-test "accepts non-empty site config" {
+test "builds empty site with zero posts cleanly" {
     let input = SiteInput {
-        config_toml: "title = \"demo\"\nbase_url = \"https://example.com\"\n",
-        posts: [SourceFile { path: "hello.md", bytes: [] }],
+        config_toml: "title = \"Empty\"\nbase_url = \"https://example.com/blog/\"\n",
+        posts: [],
         pages: [],
         templates: [],
         static_files: [],
     }
     let out = build_site(input, BuildOptions {})?
-    assert out.post_count == 1
+    assert out.post_count == 0
     assert out.page_count == 0
     assert out.tag_count == 0
     assert out.series_count == 0
-    assert out.files.len() == 0
+    assert out.files.get_view("index.html").is_some()
+    assert out.files.get_view("tags/index.html").is_some()
+    assert out.files.get_view("404.html").is_some()
+    assert out.files.get_view("atom.xml").is_some()
+    assert out.files.get_view("rss.xml").is_some()
+    assert out.files.get_view("sitemap.xml").is_some()
+
+    let .Some(atom_bytes) = out.files.get_view("atom.xml") else { assert false }
+    let atom = std.text.from_utf8_lossy(atom_bytes.view_of())
+    assert atom.contains("<updated>1970-01-01T00:00:00Z</updated>")
+    assert atom.contains("<author><name>Empty</name></author>")
+
+    let .Some(rss_bytes) = out.files.get_view("rss.xml") else { assert false }
+    let rss = std.text.from_utf8_lossy(rss_bytes.view_of())
+    assert rss.contains("<lastBuildDate>Thu, 01 Jan 1970 00:00:00 +0000</lastBuildDate>")
+
+    let layout = read_layout_config("title = \"Empty\"\nbase_url = \"https://example.com\"\nposts_dir = \"_posts\"\n")?
+    assert layout.posts_dir == "_posts"
+    assert layout.pages_dir == "content"
+    assert layout.output_dir == "dist"
     assert VERSION == "0.1.0"
 }

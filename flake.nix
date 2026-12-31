@@ -22,15 +22,15 @@
       bloodAssets = {
         "x86_64-linux" = {
           file = "blood-${bloodVersion}-linux-x86_64.tar.gz";
-          sha256 = "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b";
+          hash = "sha256-ZyL0jsBAcBdZXAU5aCB3EyOFYHcQ8WV+N2aISmSDNls=";
         };
         "aarch64-linux" = {
           file = "blood-${bloodVersion}-linux-arm64.tar.gz";
-          sha256 = "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce";
+          hash = "sha256-ZXYQ82osCwQUimUfLxMI9Y7zBOEfKZGkt+CtIgfbG84=";
         };
         "aarch64-darwin" = {
           file = "blood-${bloodVersion}-macos-arm64.tar.gz";
-          sha256 = "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1";
+          hash = "sha256-ZwN/SxPW6OrP2fMg2sKgL59v45MmO+0G0CuigdstnuE=";
         };
       };
 
@@ -47,12 +47,13 @@
 
             src = pkgs.fetchurl {
               url = "https://github.com/anomalyco/blood/releases/download/v${bloodVersion}/${asset.file}";
-              sha256 = asset.sha256;
+              hash = asset.hash;
             };
 
             dontUnpack = true;
             dontConfigure = true;
             dontBuild = true;
+            dontStrip = true;
 
             nativeBuildInputs = [
               pkgs.makeWrapper
@@ -143,6 +144,26 @@
             blood test pkg/core --engine vm
             blood test
             "${bloodSimplePkg}/bin/blood-simple" --version | grep -F "0.1.0"
+            smoke_dir="$TMPDIR/smoke-site"
+            "${bloodSimplePkg}/bin/blood-simple" init "$smoke_dir"
+            "${bloodSimplePkg}/bin/blood-simple" new "Second Post" --root "$smoke_dir" --tags "blood,nix" --series "Intro"
+            "${bloodSimplePkg}/bin/blood-simple" build --root "$smoke_dir" --output "$TMPDIR/out1"
+            "${bloodSimplePkg}/bin/blood-simple" build --root "$smoke_dir" --output "$TMPDIR/out2"
+            test -f "$TMPDIR/out1/index.html"
+            test -f "$TMPDIR/out1/atom.xml"
+            test -f "$TMPDIR/out1/rss.xml"
+            test -f "$TMPDIR/out1/sitemap.xml"
+            test -f "$TMPDIR/out1/tokens.css"
+            test -f "$TMPDIR/out1/style.css"
+            if grep -ri '<script' "$TMPDIR/out1" --include='*.html'; then
+              echo "unexpected <script in build output" >&2
+              exit 1
+            fi
+            if grep -ri 'style=' "$TMPDIR/out1" --include='*.html'; then
+              echo "unexpected inline style= in build output" >&2
+              exit 1
+            fi
+            diff -r "$TMPDIR/out1" "$TMPDIR/out2"
           '';
 
           installPhase = ''

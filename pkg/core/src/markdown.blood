@@ -1,0 +1,2409 @@
+namespace blood_simple.core
+
+priv const MAX_MD_NESTING: u64 = 64
+
+priv struct TocEntry {
+    level: u64,
+    id: str,
+    text: str,
+}
+
+priv struct MarkdownOptions {
+    allow_raw_html: bool,
+    origin: str,
+    base_url: str,
+    base_path: str,
+}
+
+priv struct MarkdownResult {
+    html: str,
+    feed_html: str,
+    toc: Vec<TocEntry>,
+    excerpt: str,
+    words: u64,
+    reading_minutes: u64,
+}
+
+priv struct LinkDef {
+    label: str,
+    dest: str,
+    title: str,
+}
+
+priv struct UsedFootnote {
+    id: str,
+    ref_count: u64,
+}
+
+@derive(Copy, Eq)
+priv enum TableAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+@derive(Copy, Eq)
+priv enum TaskCheck {
+    None,
+    Unchecked,
+    Checked,
+}
+
+priv enum Inline {
+    Text(str),
+    Code(str),
+    Em(Vec<Inline>),
+    Strong(Vec<Inline>),
+    Del(Vec<Inline>),
+    Link { dest: str, title: str, children: Vec<Inline> },
+    Image { dest: str, title: str, alt: str },
+    RawHtml(str),
+    HardBreak,
+    SoftBreak,
+    FootnoteRef { id: str, num: u64, occ: u64 },
+}
+
+priv struct ListItem {
+    task: TaskCheck,
+    blocks: Vec<Block>,
+}
+
+priv enum Block {
+    Heading { level: u64, id: str, plain: str, inlines: Vec<Inline> },
+    Paragraph(Vec<Inline>),
+    CodeBlock { info: str, code: str },
+    ThematicBreak,
+    RawHtml(str),
+    BlockQuote(Vec<Block>),
+    List { ordered: bool, start: u64, tight: bool, items: Vec<ListItem> },
+    Table { aligns: Vec<TableAlign>, header: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>> },
+}
+
+priv struct MdState {
+    path: str,
+    opts: MarkdownOptions,
+    link_defs: std.Map<str, LinkDef>,
+    fn_defs: std.Map<str, str>,
+    used_fns: Vec<UsedFootnote>,
+    used_fn_idx: std.Map<str, u64>,
+    used_ids: std.Set<str>,
+    id_counters: std.Map<str, u64>,
+    toc: Vec<TocEntry>,
+}
+
+priv fn is_valid_fn_id_bytes(b: [u8]) -> bool {
+    if b.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if !(is_ascii_alnum(c) || c == 95 || c == 45) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_fn_id(s: str) -> bool {
+    let b: [u8] = s
+    is_valid_fn_id_bytes(b)
+}
+
+priv fn normalize_label(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    let in_ws = true
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if !in_ws {
+                out.push_byte(32)
+                in_ws = true
+            }
+        } else {
+            out.push_byte(ascii_lower_byte(c))
+            in_ws = false
+        }
+        i += 1
+    }
+    let vb = out.view_of()
+    let end = vb.len()
+    if end > 0 && vb[end - 1] == 32 {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(vb[0..end])
+}
+
+priv fn is_md_escapable(c: u8) -> bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+priv fn decode_entity_at(b: [u8], pos: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    if pos >= b.len() || b[pos] != 38 {
+        return .None
+    }
+    let end = pos + 1
+    let limit = std.num.min(b.len(), pos + 34)
+    while end < limit && b[end] != 59 {
+        let c = b[end]
+        if c == 38 || c == 32 || c == 10 || c == 60 {
+            return .None
+        }
+        end += 1
+    }
+    if end >= limit || b[end] != 59 || end <= pos + 1 {
+        return .None
+    }
+    let inner = std.text.from_utf8_lossy(b[pos + 1..end])
+    let ib: [u8] = inner
+    if ib[0] == 35 {
+        if ib.len() < 2 {
+            return .None
+        }
+        let cp: u32 = 0u32
+        if ib[1] == 120 || ib[1] == 88 {
+            if ib.len() < 3 || ib.len() > 8 {
+                return .None
+            }
+            let k: u64 = 2
+            while k < ib.len() {
+                let .Some(nib) = parse_hex_nibble(ib[k]) else { return .None }
+                cp = (cp << 4) | nib
+                k += 1
+            }
+        } else {
+            if ib.len() > 8 {
+                return .None
+            }
+            let k: u64 = 1
+            while k < ib.len() {
+                let c = ib[k]
+                if c < 48 || c > 57 {
+                    return .None
+                }
+                cp = cp * 10u32 + (c - 48).to_u32()
+                k += 1
+            }
+        }
+        let safe_cp = if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+            0xFFFDu32
+        } else {
+            cp
+        }
+        push_utf8_codepoint(mut out, safe_cp)
+        return .Some(end + 1)
+    }
+    if inner == "amp" {
+        out.push_byte(38)
+        .Some(end + 1)
+    } else if inner == "lt" {
+        out.push_byte(60)
+        .Some(end + 1)
+    } else if inner == "gt" {
+        out.push_byte(62)
+        .Some(end + 1)
+    } else if inner == "quot" {
+        out.push_byte(34)
+        .Some(end + 1)
+    } else if inner == "apos" {
+        out.push_byte(39)
+        .Some(end + 1)
+    } else if inner == "nbsp" {
+        push_utf8_codepoint(mut out, 0xA0u32)
+        .Some(end + 1)
+    } else if inner == "mdash" {
+        push_utf8_codepoint(mut out, 0x2014u32)
+        .Some(end + 1)
+    } else if inner == "ndash" {
+        push_utf8_codepoint(mut out, 0x2013u32)
+        .Some(end + 1)
+    } else if inner == "copy" {
+        push_utf8_codepoint(mut out, 0x00A9u32)
+        .Some(end + 1)
+    } else {
+        .None
+    }
+}
+
+priv fn unescape_md_url_or_title(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 92 && i + 1 < b.len() && is_md_escapable(b[i + 1]) {
+            out.push_byte(b[i + 1])
+            i += 2
+        } else if b[i] == 38 {
+            if decode_entity_at(b, i, mut out) is .Some(next) {
+                i = next
+            } else {
+                out.push_byte(38)
+                i += 1
+            }
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn sanitize_link_dest(raw: str) -> str {
+    let decoded = unescape_md_url_or_title(raw)
+    if is_safe_link_url(decoded) {
+        trim_ascii_spaces(decoded).to_owned()
+    } else {
+        ""
+    }
+}
+
+priv fn sanitize_image_dest(raw: str) -> str {
+    let decoded = unescape_md_url_or_title(raw)
+    if is_safe_image_url(decoded) {
+        trim_ascii_spaces(decoded).to_owned()
+    } else {
+        ""
+    }
+}
+
+priv fn find_link_def(defs: std.Map<str, LinkDef>, label: str) -> Option<LinkDef> {
+    let norm = normalize_label(label)
+    defs.lookup_str(norm)
+}
+
+priv fn register_fn_ref(mut st: MdState, id: str) -> (u64, u64) {
+    if st.used_fn_idx.lookup_str(id) is .Some(idx) {
+        st.used_fns[idx].ref_count += 1
+        return (idx + 1, st.used_fns[idx].ref_count)
+    }
+    let idx = st.used_fns.len()
+    st.used_fns.push(UsedFootnote { id: id.clone(), ref_count: 1 })
+    st.used_fn_idx.put(id.clone(), idx)
+    (idx + 1, 1)
+}
+
+priv fn alloc_heading_id(mut st: MdState, plain: str) -> str {
+    let base = slugify(plain)
+    let root = if base.is_empty() { "section" } else { base }
+    if !st.used_ids.contains_str(root) {
+        st.used_ids.insert(root.clone())
+        return root
+    }
+    let start_n = st.id_counters.lookup_str(root) ?? 2u64
+    loop (n: u64 = start_n) {
+        let cand = "$root-$n"
+        if !st.used_ids.contains_str(cand) {
+            st.used_ids.insert(cand.clone())
+            st.id_counters.put(root.clone(), n + 1)
+            break cand
+        }
+        continue(n + 1)
+    }
+}
+
+priv fn count_leading_spaces(line: str) -> u64 {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && b[i] == 32 {
+        i += 1
+    }
+    i
+}
+
+priv fn trim_spaces_tabs(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0
+    while lo < b.len() && (b[lo] == 32 || b[lo] == 9) {
+        lo += 1
+    }
+    let hi = b.len()
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9) {
+        hi -= 1
+    }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+priv fn split_lines_owned(src: str) -> Vec<str> {
+    let b: [u8] = src
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let start = at
+        let end = std.bytes.next_line(b, mut at)
+        lines.push(std.text.from_utf8_lossy(b[start..end]))
+    }
+    lines
+}
+
+priv fn is_blank_line(line: str) -> bool {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 32 && b[i] != 9 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_thematic_break(line: str) -> bool {
+    let lead = count_leading_spaces(line)
+    if lead > 3 {
+        return false
+    }
+    let b: [u8] = line
+    if lead >= b.len() {
+        return false
+    }
+    let ch = b[lead]
+    if ch != 45 && ch != 42 && ch != 95 {
+        return false
+    }
+    let count: u64 = 0
+    let i = lead
+    while i < b.len() {
+        if b[i] == ch {
+            count += 1
+        } else if b[i] != 32 && b[i] != 9 {
+            return false
+        }
+        i += 1
+    }
+    count >= 3
+}
+
+priv fn parse_fence_open(line: str) -> Option<(u8, u64, str)> {
+    let lead = count_leading_spaces(line)
+    if lead > 3 {
+        return .None
+    }
+    let b: [u8] = line
+    if lead >= b.len() {
+        return .None
+    }
+    let ch = b[lead]
+    if ch != 96 && ch != 126 {
+        return .None
+    }
+    let i = lead
+    while i < b.len() && b[i] == ch {
+        i += 1
+    }
+    let count = i - lead
+    if count < 3 {
+        return .None
+    }
+    if ch == 96 {
+        let k = i
+        while k < b.len() {
+            if b[k] == 96 {
+                return .None
+            }
+            k += 1
+        }
+    }
+    let info = trim_spaces_tabs(std.text.from_utf8_lossy(b[i..b.len()]))
+    .Some((ch, count, info))
+}
+
+priv fn is_fence_close(line: str, ch: u8, min_count: u64) -> bool {
+    let lead = count_leading_spaces(line)
+    if lead > 3 {
+        return false
+    }
+    let b: [u8] = line
+    let i = lead
+    while i < b.len() && b[i] == ch {
+        i += 1
+    }
+    if i - lead < min_count {
+        return false
+    }
+    while i < b.len() {
+        if b[i] != 32 && b[i] != 9 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_atx_heading(line: str) -> Option<(u64, str)> {
+    let lead = count_leading_spaces(line)
+    if lead > 3 {
+        return .None
+    }
+    let b: [u8] = line
+    let i = lead
+    while i < b.len() && b[i] == 35 {
+        i += 1
+    }
+    let level = i - lead
+    if level == 0 || level > 6 {
+        return .None
+    }
+    if i < b.len() && b[i] != 32 && b[i] != 9 {
+        return .None
+    }
+    let rest = trim_spaces_tabs(std.text.from_utf8_lossy(b[i..b.len()]))
+    let rb: [u8] = rest
+    let end = rb.len()
+    while end > 0 && rb[end - 1] == 35 {
+        end -= 1
+    }
+    if end == 0 || (end < rb.len() && (rb[end - 1] == 32 || rb[end - 1] == 9)) {
+        let trimmed = trim_spaces_tabs(std.text.from_utf8_lossy(rb[0..end]))
+        return .Some((level, trimmed))
+    }
+    .Some((level, rest))
+}
+
+priv fn is_html_block_tag_name(name: str) -> bool {
+    let lw = std.text.ascii_lower_str(name)
+    lw == "address" || lw == "article" || lw == "aside" || lw == "base" || lw == "basefont"
+        || lw == "blockquote" || lw == "body" || lw == "caption" || lw == "center" || lw == "col"
+        || lw == "colgroup" || lw == "dd" || lw == "details" || lw == "dialog" || lw == "dir"
+        || lw == "div" || lw == "dl" || lw == "dt" || lw == "fieldset" || lw == "figcaption"
+        || lw == "figure" || lw == "footer" || lw == "form" || lw == "frame" || lw == "frameset"
+        || lw == "h1" || lw == "h2" || lw == "h3" || lw == "h4" || lw == "h5" || lw == "h6"
+        || lw == "head" || lw == "header" || lw == "hr" || lw == "html" || lw == "iframe"
+        || lw == "legend" || lw == "li" || lw == "link" || lw == "main" || lw == "menu"
+        || lw == "menuitem" || lw == "nav" || lw == "noframes" || lw == "ol" || lw == "optgroup"
+        || lw == "option" || lw == "p" || lw == "param" || lw == "search" || lw == "section"
+        || lw == "summary" || lw == "table" || lw == "tbody" || lw == "td" || lw == "tfoot"
+        || lw == "th" || lw == "thead" || lw == "title" || lw == "tr" || lw == "track" || lw == "ul"
+}
+
+priv fn detect_html_block_type(line: str) -> u8 {
+    let lead = count_leading_spaces(line)
+    if lead > 3 {
+        return 0
+    }
+    let b: [u8] = line
+    if lead >= b.len() || b[lead] != 60 {
+        return 0
+    }
+    let s = std.text.from_utf8_lossy(b[lead..b.len()])
+    let sl = std.text.ascii_lower_str(s)
+    if sl.starts_with("<pre") || sl.starts_with("<script") || sl.starts_with("<style") || sl.starts_with("<textarea") {
+        let tb: [u8] = sl
+        let k: u64 = 1
+        while k < tb.len() && is_ascii_alnum(tb[k]) {
+            k += 1
+        }
+        if k == tb.len() || tb[k] == 32 || tb[k] == 9 || tb[k] == 62 {
+            return 1
+        }
+    }
+    if s.starts_with("<!--") {
+        return 2
+    }
+    if s.starts_with("<?") {
+        return 3
+    }
+    if s.starts_with("<![CDATA[") {
+        return 5
+    }
+    if b.len() > lead + 2 && b[lead + 1] == 33 && ((b[lead + 2] >= 65 && b[lead + 2] <= 90) || (b[lead + 2] >= 97 && b[lead + 2] <= 122)) {
+        return 4
+    }
+    let pos = lead + 1
+    if pos < b.len() && b[pos] == 47 {
+        pos += 1
+    }
+    let tstart = pos
+    while pos < b.len() && (is_ascii_alnum(b[pos]) || b[pos] == 45) {
+        pos += 1
+    }
+    if pos > tstart {
+        let tname = std.text.from_utf8_lossy(b[tstart..pos])
+        let after_ok = pos == b.len() || b[pos] == 32 || b[pos] == 9 || b[pos] == 62 || (b[pos] == 47 && pos + 1 < b.len() && b[pos + 1] == 62)
+        if after_ok {
+            if is_html_block_tag_name(tname) {
+                return 6
+            }
+            let trimmed = trim_spaces_tabs(s)
+            if trimmed.ends_with(">") {
+                let close_pos = trimmed.find(">") catch { NotFound { .. } => 0 }
+                if close_pos + 1 == trimmed.len() {
+                    return 7
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn html_block_ends_on_line(kind: u8, line: str) -> bool {
+    if kind == 1 {
+        let lw = std.text.ascii_lower_str(line)
+        lw.contains("</pre>") || lw.contains("</script>") || lw.contains("</style>") || lw.contains("</textarea>")
+    } else if kind == 2 {
+        line.contains("-->")
+    } else if kind == 3 {
+        line.contains("?>")
+    } else if kind == 4 {
+        line.contains(">")
+    } else if kind == 5 {
+        line.contains("]]>")
+    } else {
+        false
+    }
+}
+
+priv struct ListMarker {
+    ordered: bool,
+    start: u64,
+    delim: u8,
+    content_col: u64,
+    rest: str,
+}
+
+priv fn parse_list_marker(line: str) -> Option<ListMarker> {
+    let lead = count_leading_spaces(line)
+    if lead > 3 {
+        return .None
+    }
+    let b: [u8] = line
+    if lead >= b.len() {
+        return .None
+    }
+    let c = b[lead]
+    if c == 45 || c == 42 || c == 43 {
+        if lead + 1 == b.len() || b[lead + 1] == 32 || b[lead + 1] == 9 {
+            let after = lead + 1
+            let indent: u64 = lead + 2
+            let rest_start: u64 = after
+            if after < b.len() && b[after] == 9 {
+                let tab_w = 4u64 - (after % 4u64)
+                indent = after + tab_w
+                rest_start = after + 1
+            } else {
+                let sp: u64 = 0
+                while after + sp < b.len() && b[after + sp] == 32 {
+                    sp += 1
+                }
+                indent = if after == b.len() || sp == 0 || sp > 4 { lead + 2 } else { after + sp }
+                rest_start = std.num.min(b.len(), if sp > 4 { after + 1 } else { after + sp })
+            }
+            let rest = std.text.from_utf8_lossy(b[rest_start..b.len()])
+            return .Some(ListMarker { ordered: false, start: 1, delim: c, content_col: indent, rest })
+        }
+        return .None
+    }
+    if c >= 48 && c <= 57 {
+        let i = lead
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 && i - lead < 9 {
+            i += 1
+        }
+        if i >= b.len() || (b[i] != 46 && b[i] != 41) {
+            return .None
+        }
+        let delim = b[i]
+        let num_str = std.text.from_utf8_lossy(b[lead..i])
+        let num = std.num.parse_u64(num_str) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        let after = i + 1
+        if after < b.len() && b[after] != 32 && b[after] != 9 {
+            return .None
+        }
+        let indent: u64 = after + 1
+        let rest_start: u64 = after
+        if after < b.len() && b[after] == 9 {
+            let tab_w = 4u64 - (after % 4u64)
+            indent = after + tab_w
+            rest_start = after + 1
+        } else {
+            let sp: u64 = 0
+            while after + sp < b.len() && b[after + sp] == 32 {
+                sp += 1
+            }
+            indent = if after == b.len() || sp == 0 || sp > 4 { after + 1 } else { after + sp }
+            rest_start = std.num.min(b.len(), if sp > 4 { after + 1 } else { after + sp })
+        }
+        let rest = std.text.from_utf8_lossy(b[rest_start..b.len()])
+        return .Some(ListMarker { ordered: true, start: num, delim, content_col: indent, rest })
+    }
+    .None
+}
+
+priv fn strip_leading_indent(line: str, n: u64) -> str {
+    let b: [u8] = line
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < b.len() && col < n {
+        if b[i] == 32 {
+            col += 1
+            i += 1
+        } else if b[i] == 9 {
+            col += 4
+            i += 1
+        } else {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(b[i..b.len()])
+}
+
+priv fn split_table_cells(line: str) -> Vec<str> {
+    let trimmed = trim_spaces_tabs(line)
+    let b: [u8] = trimmed
+    let lo: u64 = if !b.is_empty() && b[0] == 124 { 1 } else { 0 }
+    let hi = b.len()
+    if hi > lo && b[hi - 1] == 124 {
+        let bs: u64 = 0
+        let k = hi - 1
+        while k > lo && b[k - 1] == 92 {
+            bs += 1
+            k -= 1
+        }
+        if bs % 2 == 0 {
+            hi -= 1
+        }
+    }
+    let cells: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = lo
+    while i < hi {
+        if b[i] == 92 {
+            let bs_start = i
+            while i < hi && b[i] == 92 {
+                i += 1
+            }
+            let bs = i - bs_start
+            if i < hi && b[i] == 124 {
+                if bs % 2 == 1 {
+                    let k: u64 = 0
+                    while k + 1 < bs {
+                        cur.push_byte(92)
+                        k += 1
+                    }
+                    cur.push_byte(124)
+                    i += 1
+                } else {
+                    let k: u64 = 0
+                    while k < bs {
+                        cur.push_byte(92)
+                        k += 1
+                    }
+                }
+            } else {
+                cur.push_bytes(b[bs_start..i])
+            }
+        } else if b[i] == 124 {
+            cells.push(trim_spaces_tabs(std.text.from_utf8_lossy(cur.view_of())))
+            cur.clear()
+            i += 1
+        } else {
+            cur.push_byte(b[i])
+            i += 1
+        }
+    }
+    cells.push(trim_spaces_tabs(std.text.from_utf8_lossy(cur.view_of())))
+    cells
+}
+
+priv fn parse_table_delimiter_row(line: str, expected_cols: u64) -> Option<Vec<TableAlign>> {
+    if !line.contains("-") {
+        return .None
+    }
+    let cells = split_table_cells(line)
+    if cells.len() != expected_cols || cells.is_empty() {
+        return .None
+    }
+    let aligns: Vec<TableAlign> = []
+    for cell in cells {
+        let b: [u8] = cell
+        if b.is_empty() {
+            return .None
+        }
+        let left = b[0] == 58
+        let right = b[b.len() - 1] == 58
+        let lo: u64 = if left { 1 } else { 0 }
+        let hi: u64 = if right && b.len() > lo { b.len() - 1 } else { b.len() }
+        if hi <= lo {
+            return .None
+        }
+        let k = lo
+        while k < hi {
+            if b[k] != 45 {
+                return .None
+            }
+            k += 1
+        }
+        let al = if left && right {
+            TableAlign.Center
+        } else if left {
+            TableAlign.Left
+        } else if right {
+            TableAlign.Right
+        } else {
+            TableAlign.None
+        }
+        aligns.push(al)
+    }
+    .Some(move aligns)
+}
+
+priv fn try_parse_fn_def_header(line: str) -> Option<(str, str)> {
+    let lead = count_leading_spaces(line)
+    if lead > 3 {
+        return .None
+    }
+    let b: [u8] = line
+    if lead + 4 >= b.len() || b[lead] != 91 || b[lead + 1] != 94 {
+        return .None
+    }
+    let i = lead + 2
+    while i < b.len() && b[i] != 93 {
+        i += 1
+    }
+    if i + 1 >= b.len() || b[i] != 93 || b[i + 1] != 58 {
+        return .None
+    }
+    let raw_id = std.text.from_utf8_lossy(b[lead + 2..i])
+    if !is_valid_fn_id(raw_id) {
+        return .None
+    }
+    let id = std.text.ascii_lower_str(raw_id)
+    let rest = trim_spaces_tabs(std.text.from_utf8_lossy(b[i + 2..b.len()]))
+    .Some((id, rest))
+}
+
+priv fn try_parse_link_def(line: str) -> Option<LinkDef> {
+    let lead = count_leading_spaces(line)
+    if lead > 3 {
+        return .None
+    }
+    let b: [u8] = line
+    if lead >= b.len() || b[lead] != 91 {
+        return .None
+    }
+    if lead + 1 < b.len() && b[lead + 1] == 94 {
+        return .None
+    }
+    let i = lead + 1
+    while i < b.len() && b[i] != 93 {
+        if b[i] == 91 {
+            return .None
+        }
+        i += 1
+    }
+    if i + 1 >= b.len() || b[i] != 93 || b[i + 1] != 58 {
+        return .None
+    }
+    let label = normalize_label(std.text.from_utf8_lossy(b[lead + 1..i]))
+    if label.is_empty() {
+        return .None
+    }
+    let pos = i + 2
+    while pos < b.len() && (b[pos] == 32 || b[pos] == 9) {
+        pos += 1
+    }
+    if pos >= b.len() {
+        return .None
+    }
+    let dest_raw = ""
+    if b[pos] == 60 {
+        let dstart = pos + 1
+        pos += 1
+        while pos < b.len() && b[pos] != 62 {
+            pos += 1
+        }
+        if pos >= b.len() {
+            return .None
+        }
+        dest_raw = std.text.from_utf8_lossy(b[dstart..pos])
+        pos += 1
+    } else {
+        let dstart = pos
+        while pos < b.len() && b[pos] != 32 && b[pos] != 9 {
+            pos += 1
+        }
+        dest_raw = std.text.from_utf8_lossy(b[dstart..pos])
+    }
+    while pos < b.len() && (b[pos] == 32 || b[pos] == 9) {
+        pos += 1
+    }
+    let title = ""
+    if pos < b.len() && (b[pos] == 34 || b[pos] == 39 || b[pos] == 40) {
+        let close_ch = if b[pos] == 40 { 41u8 } else { b[pos] }
+        let tstart = pos + 1
+        pos += 1
+        while pos < b.len() && b[pos] != close_ch {
+            if b[pos] == 92 && pos + 1 < b.len() {
+                pos += 2
+            } else {
+                pos += 1
+            }
+        }
+        if pos >= b.len() {
+            return .None
+        }
+        title = unescape_md_url_or_title(std.text.from_utf8_lossy(b[tstart..pos]))
+        pos += 1
+    }
+    while pos < b.len() && (b[pos] == 32 || b[pos] == 9) {
+        pos += 1
+    }
+    if pos != b.len() {
+        return .None
+    }
+    .Some(LinkDef { label, dest: dest_raw, title })
+}
+
+priv fn extract_defs_and_body_lines(lines: Vec<str>, mut st: MdState) -> Vec<str> {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    let in_fence = false
+    let fence_ch: u8 = 0
+    let fence_len: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if in_fence {
+            kept.push(line.clone())
+            if is_fence_close(line, fence_ch, fence_len) {
+                in_fence = false
+            }
+            i += 1
+            continue
+        }
+        if parse_fence_open(line) is .Some(f) {
+            in_fence = true
+            fence_ch = f.0
+            fence_len = f.1
+            kept.push(line.clone())
+            i += 1
+            continue
+        }
+        if try_parse_fn_def_header(line) is .Some(fh) {
+            let fn_lines: Vec<str> = [fh.1]
+            i += 1
+            while i < lines.len() {
+                let nxt = lines[i]
+                if is_blank_line(nxt) {
+                    let k = i
+                    while k < lines.len() && is_blank_line(lines[k]) {
+                        k += 1
+                    }
+                    if k < lines.len() && (count_leading_spaces(lines[k]) >= 4 || lines[k].starts_with("\t")) {
+                        fn_lines.push("")
+                        i = k
+                        continue
+                    }
+                    break
+                }
+                if count_leading_spaces(nxt) >= 4 || nxt.starts_with("\t") {
+                    fn_lines.push(strip_leading_indent(nxt, 4))
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if st.fn_defs.index_of_str_opt(fh.0).is_none() {
+                st.fn_defs.put(fh.0, std.text.join(fn_lines, "\n"))
+            }
+            continue
+        }
+        if try_parse_link_def(line) is .Some(ld) {
+            if st.link_defs.index_of_str_opt(ld.label).is_none() {
+                st.link_defs.put(ld.label.clone(), move ld)
+            }
+            i += 1
+            continue
+        }
+        kept.push(line.clone())
+        i += 1
+    }
+    kept
+}
+
+priv struct InlineFailState {
+    failed_ticks_mask: u64,
+    failed_ticks_long: Vec<u64>,
+    no_star3: bool,
+    no_star2: bool,
+    no_star1: bool,
+    no_under3: bool,
+    no_under2: bool,
+    no_under1: bool,
+    no_tilde2: bool,
+    no_comment_close: bool,
+    no_pi_close: bool,
+    no_cdata_close: bool,
+    no_decl_close: bool,
+    no_rparen: bool,
+    no_dquote: bool,
+    no_squote: bool,
+}
+
+priv fn new_inline_fail_state() -> InlineFailState {
+    InlineFailState {
+        failed_ticks_mask: 0,
+        failed_ticks_long: [],
+        no_star3: false,
+        no_star2: false,
+        no_star1: false,
+        no_under3: false,
+        no_under2: false,
+        no_under1: false,
+        no_tilde2: false,
+        no_comment_close: false,
+        no_pi_close: false,
+        no_cdata_close: false,
+        no_decl_close: false,
+        no_rparen: false,
+        no_dquote: false,
+        no_squote: false,
+    }
+}
+
+priv fn is_tick_failed(fail_st: InlineFailState, ticks: u64) -> bool {
+    if ticks >= 1 && ticks <= 63 {
+        let bit = 1u64 << ticks
+        return (fail_st.failed_ticks_mask & bit) != 0
+    }
+    for t in fail_st.failed_ticks_long {
+        if t == ticks {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mark_tick_failed(mut fail_st: InlineFailState, ticks: u64) {
+    if ticks >= 1 && ticks <= 63 {
+        fail_st.failed_ticks_mask = fail_st.failed_ticks_mask | (1u64 << ticks)
+        return
+    }
+    for t in fail_st.failed_ticks_long {
+        if t == ticks {
+            return
+        }
+    }
+    fail_st.failed_ticks_long.push(ticks)
+}
+
+priv fn find_matching_backticks(b: [u8], from: u64, ticks: u64, mut fail_st: InlineFailState) -> Option<u64> {
+    if is_tick_failed(fail_st, ticks) {
+        return .None
+    }
+    let i = from
+    while i < b.len() {
+        if b[i] == 96 {
+            let start = i
+            while i < b.len() && b[i] == 96 {
+                i += 1
+            }
+            if i - start == ticks {
+                return .Some(start)
+            }
+        } else {
+            i += 1
+        }
+    }
+    mark_tick_failed(mut fail_st, ticks)
+    .None
+}
+
+priv fn build_bracket_matches(b: [u8], mut fail_st: InlineFailState) -> Vec<u64> {
+    let has_lbracket = false
+    let scan: u64 = 0
+    while scan < b.len() {
+        if b[scan] == 91 {
+            has_lbracket = true
+            break
+        }
+        scan += 1
+    }
+    if !has_lbracket {
+        return []
+    }
+    let matches: Vec<u64> = Vec.with_capacity(b.len())
+    let k: u64 = 0
+    while k < b.len() {
+        matches.push(0)
+        k += 1
+    }
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 92 && i + 1 < b.len() {
+            i += 2
+        } else if b[i] == 96 {
+            let tstart = i
+            while i < b.len() && b[i] == 96 {
+                i += 1
+            }
+            let ticks = i - tstart
+            if find_matching_backticks(b, i, ticks, mut fail_st) is .Some(close) {
+                i = close + ticks
+            }
+        } else if b[i] == 91 {
+            stack.push(i)
+            i += 1
+        } else if b[i] == 93 {
+            if !stack.is_empty() {
+                let open_pos = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+                matches[open_pos] = i + 1
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    matches
+}
+
+priv fn find_closing_delim3(b: [u8], from: u64, ch: u8, mut fail_st: InlineFailState) -> Option<u64> {
+    let i = from
+    while i + 2 < b.len() {
+        if b[i] == 92 && i + 1 < b.len() {
+            i += 2
+        } else if b[i] == 96 {
+            let tstart = i
+            while i < b.len() && b[i] == 96 {
+                i += 1
+            }
+            let ticks = i - tstart
+            if find_matching_backticks(b, i, ticks, mut fail_st) is .Some(close) {
+                i = close + ticks
+            }
+        } else if b[i] == ch && b[i + 1] == ch && b[i + 2] == ch && i > from && b[i - 1] != 32 && b[i - 1] != 9 && b[i - 1] != 10 {
+            if ch == 95 && i + 3 < b.len() && is_ascii_alnum(b[i + 3]) {
+                i += 1
+                continue
+            }
+            return .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn find_closing_delim2(b: [u8], from: u64, ch: u8, mut fail_st: InlineFailState) -> Option<u64> {
+    let i = from
+    while i + 1 < b.len() {
+        if b[i] == 92 && i + 1 < b.len() {
+            i += 2
+        } else if b[i] == 96 {
+            let tstart = i
+            while i < b.len() && b[i] == 96 {
+                i += 1
+            }
+            let ticks = i - tstart
+            if find_matching_backticks(b, i, ticks, mut fail_st) is .Some(close) {
+                i = close + ticks
+            }
+        } else if b[i] == ch && b[i + 1] == ch && i > from && b[i - 1] != 32 && b[i - 1] != 9 && b[i - 1] != 10 {
+            return .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn find_closing_delim1(b: [u8], from: u64, ch: u8, mut fail_st: InlineFailState) -> Option<u64> {
+    let i = from
+    while i < b.len() {
+        if b[i] == 92 && i + 1 < b.len() {
+            i += 2
+        } else if b[i] == 96 {
+            let tstart = i
+            while i < b.len() && b[i] == 96 {
+                i += 1
+            }
+            let ticks = i - tstart
+            if find_matching_backticks(b, i, ticks, mut fail_st) is .Some(close) {
+                i = close + ticks
+            }
+        } else if b[i] == ch && i > from && b[i - 1] != 32 && b[i - 1] != 9 && b[i - 1] != 10 {
+            let next_same = i + 1 < b.len() && b[i + 1] == ch
+            if !next_same {
+                if ch == 95 && i + 1 < b.len() && is_ascii_alnum(b[i + 1]) {
+                    i += 1
+                    continue
+                }
+                return .Some(i)
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn slice_has_unescaped_bracket(b: [u8], lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        if b[i] == 92 && i + 1 < hi {
+            i += 2
+        } else if b[i] == 91 || b[i] == 93 {
+            return true
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn parse_inline_link_tail(b: [u8], open_paren: u64, mut fail_st: InlineFailState) -> Option<(str, str, u64)> {
+    if fail_st.no_rparen || open_paren >= b.len() || b[open_paren] != 40 {
+        return .None
+    }
+    let pos = open_paren + 1
+    while pos < b.len() && (b[pos] == 32 || b[pos] == 9 || b[pos] == 10) {
+        pos += 1
+    }
+    if pos >= b.len() {
+        fail_st.no_rparen = true
+        return .None
+    }
+    let dest = ""
+    let saw_rparen = false
+    if b[pos] == 60 {
+        let dstart = pos + 1
+        pos += 1
+        while pos < b.len() && b[pos] != 62 && b[pos] != 10 {
+            if b[pos] == 41 {
+                saw_rparen = true
+            }
+            if b[pos] == 92 && pos + 1 < b.len() {
+                pos += 2
+            } else {
+                pos += 1
+            }
+        }
+        if pos >= b.len() {
+            if !saw_rparen {
+                fail_st.no_rparen = true
+            }
+            return .None
+        }
+        if b[pos] != 62 {
+            return .None
+        }
+        dest = std.text.from_utf8_lossy(b[dstart..pos])
+        pos += 1
+    } else if b[pos] != 41 {
+        let dstart = pos
+        let pdepth: u64 = 0
+        while pos < b.len() {
+            let c = b[pos]
+            if c == 92 && pos + 1 < b.len() {
+                pos += 2
+            } else if c == 40 {
+                pdepth += 1
+                if pdepth > 32 {
+                    return .None
+                }
+                pos += 1
+            } else if c == 41 {
+                saw_rparen = true
+                if pdepth == 0 {
+                    break
+                }
+                pdepth -= 1
+                pos += 1
+            } else if c == 32 || c == 9 || c == 10 {
+                break
+            } else {
+                pos += 1
+            }
+        }
+        if pos >= b.len() && !saw_rparen {
+            fail_st.no_rparen = true
+            return .None
+        }
+        dest = std.text.from_utf8_lossy(b[dstart..pos])
+    }
+    while pos < b.len() && (b[pos] == 32 || b[pos] == 9 || b[pos] == 10) {
+        pos += 1
+    }
+    let title = ""
+    if pos < b.len() && (b[pos] == 34 || b[pos] == 39) {
+        let q = b[pos]
+        if (q == 34 && fail_st.no_dquote) || (q == 39 && fail_st.no_squote) {
+            return .None
+        }
+        let tstart = pos + 1
+        pos += 1
+        while pos < b.len() && b[pos] != q {
+            if b[pos] == 92 && pos + 1 < b.len() {
+                pos += 2
+            } else {
+                pos += 1
+            }
+        }
+        if pos >= b.len() {
+            if q == 34 { fail_st.no_dquote = true } else { fail_st.no_squote = true }
+            return .None
+        }
+        title = unescape_md_url_or_title(std.text.from_utf8_lossy(b[tstart..pos]))
+        pos += 1
+        while pos < b.len() && (b[pos] == 32 || b[pos] == 9 || b[pos] == 10) {
+            pos += 1
+        }
+    }
+    if pos >= b.len() {
+        if !saw_rparen {
+            fail_st.no_rparen = true
+        }
+        return .None
+    }
+    if b[pos] != 41 {
+        return .None
+    }
+    .Some((dest, title, pos + 1))
+}
+
+priv fn try_parse_inline_html(b: [u8], pos: u64, mut fail_st: InlineFailState) -> Option<(bool, str, u64)> {
+    if pos + 2 >= b.len() || b[pos] != 60 {
+        return .None
+    }
+    if pos + 3 < b.len() && b[pos + 1] == 33 && b[pos + 2] == 45 && b[pos + 3] == 45 {
+        if fail_st.no_comment_close {
+            return .None
+        }
+        let i = pos + 4
+        while i + 2 < b.len() && !(b[i] == 45 && b[i + 1] == 45 && b[i + 2] == 62) {
+            i += 1
+        }
+        if i + 2 < b.len() {
+            return .Some((false, std.text.from_utf8_lossy(b[pos..i + 3]), i + 3))
+        }
+        fail_st.no_comment_close = true
+        return .None
+    }
+    if b[pos + 1] == 63 {
+        if fail_st.no_pi_close {
+            return .None
+        }
+        let i = pos + 2
+        while i + 1 < b.len() && !(b[i] == 63 && b[i + 1] == 62) {
+            i += 1
+        }
+        if i + 1 < b.len() {
+            return .Some((false, std.text.from_utf8_lossy(b[pos..i + 2]), i + 2))
+        }
+        fail_st.no_pi_close = true
+        return .None
+    }
+    if pos + 8 < b.len() && std.bytes.eq(b[pos..pos + 9], b"<![CDATA[") {
+        if fail_st.no_cdata_close {
+            return .None
+        }
+        let i = pos + 9
+        while i + 2 < b.len() && !(b[i] == 93 && b[i + 1] == 93 && b[i + 2] == 62) {
+            i += 1
+        }
+        if i + 2 < b.len() {
+            return .Some((false, std.text.from_utf8_lossy(b[pos..i + 3]), i + 3))
+        }
+        fail_st.no_cdata_close = true
+        return .None
+    }
+    if b[pos + 1] == 33 && is_ascii_alnum(b[pos + 2]) {
+        if fail_st.no_decl_close {
+            return .None
+        }
+        let i = pos + 2
+        while i < b.len() && b[i] != 62 {
+            i += 1
+        }
+        if i < b.len() {
+            return .Some((false, std.text.from_utf8_lossy(b[pos..i + 1]), i + 1))
+        }
+        fail_st.no_decl_close = true
+        return .None
+    }
+    let scan = pos + 1
+    while scan < b.len() && b[scan] != 62 && b[scan] != 60 && b[scan] != 10 {
+        scan += 1
+    }
+    if scan >= b.len() || b[scan] != 62 {
+        return .None
+    }
+    let inner = std.text.from_utf8_lossy(b[pos + 1..scan])
+    if !inner.contains(" ") && !inner.contains("\t") && find_scheme_colon(inner).is_some() {
+        return .Some((true, inner, scan + 1))
+    }
+    let c1 = b[pos + 1]
+    if (c1 == 47 && pos + 2 < scan && ((b[pos + 2] >= 65 && b[pos + 2] <= 90) || (b[pos + 2] >= 97 && b[pos + 2] <= 122)))
+        || (c1 >= 65 && c1 <= 90)
+        || (c1 >= 97 && c1 <= 122)
+    {
+        return .Some((false, std.text.from_utf8_lossy(b[pos..scan + 1]), scan + 1))
+    }
+    .None
+}
+
+priv fn push_text_inline(mut out: Vec<Inline>, mut buf: std.bytes.Bytes) {
+    if !buf.is_empty() {
+        out.push(Inline.Text(std.text.from_utf8_lossy(buf.view_of())))
+        buf.clear()
+    }
+}
+
+priv fn parse_inlines(src: str, mut st: MdState, depth: u64, in_link: bool) -> Vec<Inline> {
+    if depth > 16 {
+        return [Inline.Text(src.clone())]
+    }
+    let b: [u8] = src
+    let out: Vec<Inline> = []
+    let txt = std.bytes.Bytes.new()
+    let fail_st = new_inline_fail_state()
+    let bracket_matches = build_bracket_matches(b, mut fail_st)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 92 && i + 1 < b.len() {
+            if b[i + 1] == 10 {
+                push_text_inline(mut out, mut txt)
+                out.push(.HardBreak)
+                i += 2
+                continue
+            }
+            if is_md_escapable(b[i + 1]) {
+                txt.push_byte(b[i + 1])
+                i += 2
+                continue
+            }
+        }
+        if c == 10 {
+            let tb = txt.view_of()
+            let hard = tb.len() >= 2 && tb[tb.len() - 1] == 32 && tb[tb.len() - 2] == 32
+            if hard {
+                let trim_end = tb.len()
+                while trim_end > 0 && tb[trim_end - 1] == 32 {
+                    trim_end -= 1
+                }
+                let trimmed = std.text.from_utf8_lossy(tb[0..trim_end])
+                txt.clear()
+                if !trimmed.is_empty() {
+                    out.push(.Text(trimmed))
+                }
+                out.push(.HardBreak)
+            } else {
+                push_text_inline(mut out, mut txt)
+                out.push(.SoftBreak)
+            }
+            i += 1
+            continue
+        }
+        if c == 38 {
+            if decode_entity_at(b, i, mut txt) is .Some(next) {
+                i = next
+                continue
+            }
+            txt.push_byte(38)
+            i += 1
+            continue
+        }
+        if c == 96 {
+            let tstart = i
+            while i < b.len() && b[i] == 96 {
+                i += 1
+            }
+            let ticks = i - tstart
+            if find_matching_backticks(b, i, ticks, mut fail_st) is .Some(close) {
+                push_text_inline(mut out, mut txt)
+                let raw_code = std.text.from_utf8_lossy(b[i..close])
+                let norm_code = raw_code.replace("\n", " ")
+                let cb: [u8] = norm_code
+                let final_code = if cb.len() >= 2 && cb[0] == 32 && cb[cb.len() - 1] == 32 && !is_blank_line(norm_code) {
+                    std.text.from_utf8_lossy(cb[1..cb.len() - 1])
+                } else {
+                    norm_code
+                }
+                out.push(.Code(final_code))
+                i = close + ticks
+                continue
+            }
+            txt.push_bytes(b[tstart..i])
+            continue
+        }
+        if c == 60 {
+            if try_parse_inline_html(b, i, mut fail_st) is .Some(ht) {
+                push_text_inline(mut out, mut txt)
+                if ht.0 {
+                    if !in_link && is_safe_link_url(ht.1) {
+                        let href = trim_ascii_spaces(ht.1).to_owned()
+                        let disp = if starts_with_ignore_ascii_case(href, "mailto:") {
+                            let hb: [u8] = href
+                            std.text.from_utf8_lossy(hb[7..hb.len()])
+                        } else {
+                            href.clone()
+                        }
+                        out.push(.Link { dest: href, title: "", children: [.Text(disp)] })
+                    } else {
+                        out.push(.Text("<${ht.1}>"))
+                    }
+                } else {
+                    out.push(.RawHtml(ht.1))
+                }
+                i = ht.2
+                continue
+            }
+            txt.push_byte(60)
+            i += 1
+            continue
+        }
+        if !in_link && (c == 104 || c == 72) && (i == 0 || b[i - 1] == 32 || b[i - 1] == 9 || b[i - 1] == 10 || b[i - 1] == 40) {
+            let tail: view str = src[i..b.len()]
+            let is_https = starts_with_ignore_ascii_case(tail, "https://")
+            let is_http = !is_https && starts_with_ignore_ascii_case(tail, "http://")
+            if is_https || is_http {
+                let end = i
+                while end < b.len() && b[end] > 32 && b[end] != 60 && b[end] != 62 {
+                    end += 1
+                }
+                while end > i {
+                    let lc = b[end - 1]
+                    if lc == 46 || lc == 44 || lc == 59 || lc == 58 || lc == 33 || lc == 63 || lc == 41 {
+                        end -= 1
+                    } else {
+                        break
+                    }
+                }
+                let min_len: u64 = if is_https { 8 } else { 7 }
+                let url = std.text.from_utf8_lossy(b[i..end])
+                if is_safe_link_url(url) && url.len() > min_len {
+                    push_text_inline(mut out, mut txt)
+                    out.push(.Link { dest: url.clone(), title: "", children: [.Text(url)] })
+                    i = end
+                    continue
+                }
+            }
+        }
+        if c == 33 && i + 1 < b.len() && b[i + 1] == 91 && !bracket_matches.is_empty() {
+            let mb = bracket_matches[i + 1]
+            if mb > 0 {
+                let rb = mb - 1
+                if rb + 1 < b.len() && b[rb + 1] == 40 {
+                    if parse_inline_link_tail(b, rb + 1, mut fail_st) is .Some(lt) {
+                        push_text_inline(mut out, mut txt)
+                        let alt_raw = std.text.from_utf8_lossy(b[i + 2..rb])
+                        out.push(.Image {
+                            dest: sanitize_image_dest(lt.0),
+                            title: lt.1,
+                            alt: unescape_md_url_or_title(alt_raw),
+                        })
+                        i = lt.2
+                        continue
+                    }
+                }
+            }
+        }
+        if c == 91 && !bracket_matches.is_empty() {
+            let mb = bracket_matches[i]
+            if mb > 0 {
+                let rb = mb - 1
+                if i + 1 < rb && b[i + 1] == 94 && rb - (i + 2) <= 256 && is_valid_fn_id_bytes(b[i + 2..rb]) {
+                    let raw_id = std.text.from_utf8_lossy(b[i + 2..rb])
+                    let id = std.text.ascii_lower_str(raw_id)
+                    if st.fn_defs.index_of_str_opt(id).is_some() {
+                        push_text_inline(mut out, mut txt)
+                        let reg = register_fn_ref(mut st, id)
+                        out.push(.FootnoteRef { id, num: reg.0, occ: reg.1 })
+                        i = rb + 1
+                        continue
+                    }
+                }
+                if !in_link {
+                    if rb + 1 < b.len() && b[rb + 1] == 40 {
+                        if parse_inline_link_tail(b, rb + 1, mut fail_st) is .Some(lt) {
+                            push_text_inline(mut out, mut txt)
+                            let inner_src = std.text.from_utf8_lossy(b[i + 1..rb])
+                            let children = parse_inlines(inner_src, mut st, depth + 1, true)
+                            out.push(.Link {
+                                dest: sanitize_link_dest(lt.0),
+                                title: lt.1,
+                                children: move children,
+                            })
+                            i = lt.2
+                            continue
+                        }
+                    } else if rb + 1 < b.len() && b[rb + 1] == 91 && !st.link_defs.is_empty() {
+                        let mb2 = bracket_matches[rb + 1]
+                        if mb2 > 0 {
+                            let rb2 = mb2 - 1
+                            let ref_len = rb2 - (rb + 2)
+                            if ref_len <= 999 {
+                                let lookup_ok = if ref_len == 0 {
+                                    rb - (i + 1) <= 999 && !slice_has_unescaped_bracket(b, i + 1, rb)
+                                } else {
+                                    !slice_has_unescaped_bracket(b, rb + 2, rb2)
+                                }
+                                if lookup_ok {
+                                    let lookup = if ref_len == 0 {
+                                        std.text.from_utf8_lossy(b[i + 1..rb])
+                                    } else {
+                                        std.text.from_utf8_lossy(b[rb + 2..rb2])
+                                    }
+                                    if find_link_def(st.link_defs, lookup) is .Some(ld) {
+                                        push_text_inline(mut out, mut txt)
+                                        let inner_src = std.text.from_utf8_lossy(b[i + 1..rb])
+                                        let children = parse_inlines(inner_src, mut st, depth + 1, true)
+                                        out.push(.Link {
+                                            dest: sanitize_link_dest(ld.dest),
+                                            title: ld.title,
+                                            children: move children,
+                                        })
+                                        i = rb2 + 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    } else if !st.link_defs.is_empty() && rb - (i + 1) <= 999 && !slice_has_unescaped_bracket(b, i + 1, rb) {
+                        let inner_src = std.text.from_utf8_lossy(b[i + 1..rb])
+                        if find_link_def(st.link_defs, inner_src) is .Some(ld) {
+                            push_text_inline(mut out, mut txt)
+                            let children = parse_inlines(inner_src, mut st, depth + 1, true)
+                            out.push(.Link {
+                                dest: sanitize_link_dest(ld.dest),
+                                title: ld.title,
+                                children: move children,
+                            })
+                            i = rb + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if c == 126 && i + 1 < b.len() && b[i + 1] == 126 && !fail_st.no_tilde2 {
+            if i + 2 < b.len() && b[i + 2] != 32 && b[i + 2] != 9 && b[i + 2] != 10 {
+                if find_closing_delim2(b, i + 2, 126, mut fail_st) is .Some(close) {
+                    push_text_inline(mut out, mut txt)
+                    let inner = std.text.from_utf8_lossy(b[i + 2..close])
+                    let children = parse_inlines(inner, mut st, depth + 1, in_link)
+                    out.push(.Del(move children))
+                    i = close + 2
+                    continue
+                }
+                fail_st.no_tilde2 = true
+            }
+        }
+        if (c == 42 || c == 95) && i + 2 < b.len() && b[i + 1] == c && b[i + 2] == c {
+            let blocked = if c == 42 { fail_st.no_star3 } else { fail_st.no_under3 }
+            let word_ok = c == 42 || i == 0 || !is_ascii_alnum(b[i - 1])
+            if !blocked && word_ok && i + 3 < b.len() && b[i + 3] != 32 && b[i + 3] != 9 && b[i + 3] != 10 && b[i + 3] != c {
+                if find_closing_delim3(b, i + 3, c, mut fail_st) is .Some(close) {
+                    push_text_inline(mut out, mut txt)
+                    let inner = std.text.from_utf8_lossy(b[i + 3..close])
+                    let children = parse_inlines(inner, mut st, depth + 1, in_link)
+                    out.push(.Strong([.Em(move children)]))
+                    i = close + 3
+                    continue
+                }
+                if c == 42 { fail_st.no_star3 = true } else { fail_st.no_under3 = true }
+            }
+        }
+        if (c == 42 || c == 95) && i + 1 < b.len() && b[i + 1] == c {
+            let blocked = if c == 42 { fail_st.no_star2 } else { fail_st.no_under2 }
+            let word_ok = c == 42 || i == 0 || !is_ascii_alnum(b[i - 1])
+            if !blocked && word_ok && i + 2 < b.len() && b[i + 2] != 32 && b[i + 2] != 9 && b[i + 2] != 10 {
+                if find_closing_delim2(b, i + 2, c, mut fail_st) is .Some(close) {
+                    push_text_inline(mut out, mut txt)
+                    let inner = std.text.from_utf8_lossy(b[i + 2..close])
+                    let children = parse_inlines(inner, mut st, depth + 1, in_link)
+                    out.push(.Strong(move children))
+                    i = close + 2
+                    continue
+                }
+                if c == 42 { fail_st.no_star2 = true } else { fail_st.no_under2 = true }
+            }
+        }
+        if c == 42 || c == 95 {
+            let blocked = if c == 42 { fail_st.no_star1 } else { fail_st.no_under1 }
+            let word_ok = c == 42 || i == 0 || !is_ascii_alnum(b[i - 1])
+            if !blocked && word_ok && i + 1 < b.len() && b[i + 1] != 32 && b[i + 1] != 9 && b[i + 1] != 10 && b[i + 1] != c {
+                if find_closing_delim1(b, i + 1, c, mut fail_st) is .Some(close) {
+                    push_text_inline(mut out, mut txt)
+                    let inner = std.text.from_utf8_lossy(b[i + 1..close])
+                    let children = parse_inlines(inner, mut st, depth + 1, in_link)
+                    out.push(.Em(move children))
+                    i = close + 1
+                    continue
+                }
+                if c == 42 { fail_st.no_star1 = true } else { fail_st.no_under1 = true }
+            }
+        }
+        txt.push_byte(c)
+        i += 1
+    }
+    push_text_inline(mut out, mut txt)
+    out
+}
+
+priv fn inlines_to_plain(inlines: Vec<Inline>, include_fn: bool, mut out: std.bytes.Bytes) {
+    for node in inlines {
+        match node {
+            .Text(s) => out.push_str(s),
+            .Code(s) => out.push_str(s),
+            .Em(ch) => inlines_to_plain(ch, include_fn, mut out),
+            .Strong(ch) => inlines_to_plain(ch, include_fn, mut out),
+            .Del(ch) => inlines_to_plain(ch, include_fn, mut out),
+            .Link { children, .. } => inlines_to_plain(children, include_fn, mut out),
+            .Image { alt, .. } => out.push_str(alt),
+            .RawHtml(_) => {}
+            .HardBreak => out.push_byte(32),
+            .SoftBreak => out.push_byte(32),
+            .FootnoteRef { num, .. } => {
+                if include_fn {
+                    out.push_byte(91)
+                    out.push_u64(num)
+                    out.push_byte(93)
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_blocks(lines: Vec<str>, mut st: MdState, depth: u64, base_line: u64) -> Vec<Block> fails { Error } {
+    if depth > MAX_MD_NESTING {
+        fail Error {
+            kind: .NestingLimit,
+            path: st.path.clone(),
+            line: base_line,
+            message: "Markdown block nesting exceeds limit (64)",
+        }
+    }
+    let blocks: Vec<Block> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if is_blank_line(line) {
+            i += 1
+            continue
+        }
+        if parse_fence_open(line) is .Some(f) {
+            let code_lines: Vec<str> = []
+            i += 1
+            while i < lines.len() {
+                if is_fence_close(lines[i], f.0, f.1) {
+                    i += 1
+                    break
+                }
+                code_lines.push(lines[i].clone())
+                i += 1
+            }
+            let code_body = if code_lines.is_empty() {
+                ""
+            } else {
+                let joined = std.text.join(code_lines, "\n")
+                joined.push("\n")
+                joined
+            }
+            blocks.push(.CodeBlock { info: f.2, code: move code_body })
+            continue
+        }
+        if parse_atx_heading(line) is .Some(h) {
+            let inlines = parse_inlines(h.1, mut st, 0, false)
+            let plain_buf = std.bytes.Bytes.new()
+            inlines_to_plain(inlines, false, mut plain_buf)
+            let plain = trim_spaces_tabs(std.text.from_utf8_lossy(plain_buf.view_of()))
+            blocks.push(.Heading { level: h.0, id: "", plain, inlines: move inlines })
+            i += 1
+            continue
+        }
+        if is_thematic_break(line) {
+            blocks.push(.ThematicBreak)
+            i += 1
+            continue
+        }
+        let html_kind = detect_html_block_type(line)
+        if html_kind != 0 {
+            let hlines: Vec<str> = [line.clone()]
+            i += 1
+            if html_kind <= 5 {
+                if !html_block_ends_on_line(html_kind, line) {
+                    while i < lines.len() {
+                        let cur = lines[i]
+                        hlines.push(cur.clone())
+                        i += 1
+                        if html_block_ends_on_line(html_kind, cur) {
+                            break
+                        }
+                    }
+                }
+            } else {
+                while i < lines.len() && !is_blank_line(lines[i]) {
+                    hlines.push(lines[i].clone())
+                    i += 1
+                }
+            }
+            blocks.push(.RawHtml(std.text.join(hlines, "\n")))
+            continue
+        }
+        let lead = count_leading_spaces(line)
+        let lb: [u8] = line
+        if lead <= 3 && lead < lb.len() && lb[lead] == 62 {
+            let q_lines: Vec<str> = []
+            while i < lines.len() {
+                let ql = lines[i]
+                let qlead = count_leading_spaces(ql)
+                let qb: [u8] = ql
+                if qlead <= 3 && qlead < qb.len() && qb[qlead] == 62 {
+                    let after = qlead + 1
+                    let cut = if after < qb.len() && qb[after] == 32 { after + 1 } else { after }
+                    q_lines.push(std.text.from_utf8_lossy(qb[cut..qb.len()]))
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let inner = parse_blocks(q_lines, mut st, depth + 1, base_line + i)?
+            blocks.push(.BlockQuote(move inner))
+            continue
+        }
+        if parse_list_marker(line) is .Some(first_m) {
+            let items: Vec<ListItem> = []
+            let tight = true
+            while i < lines.len() {
+                let .Some(m) = parse_list_marker(lines[i]) else { break }
+                if m.ordered != first_m.ordered || m.delim != first_m.delim {
+                    break
+                }
+                let item_lines: Vec<str> = [m.rest]
+                let item_had_blank = false
+                i += 1
+                while i < lines.len() {
+                    let cur = lines[i]
+                    if is_blank_line(cur) {
+                        let k = i
+                        while k < lines.len() && is_blank_line(lines[k]) {
+                            k += 1
+                        }
+                        if k < lines.len() {
+                            let nxt = lines[k]
+                            let nsp = count_leading_spaces(nxt)
+                            if nsp >= m.content_col || nxt.starts_with("\t") {
+                                item_lines.push("")
+                                item_had_blank = true
+                                tight = false
+                                i = k
+                                continue
+                            }
+                            if parse_list_marker(nxt) is .Some(nm) {
+                                if nm.ordered == first_m.ordered && nm.delim == first_m.delim {
+                                    tight = false
+                                    i = k
+                                    break
+                                }
+                            }
+                        }
+                        break
+                    }
+                    let csp = count_leading_spaces(cur)
+                    if csp >= m.content_col || cur.starts_with("\t") {
+                        item_lines.push(strip_leading_indent(cur, m.content_col))
+                        i += 1
+                    } else if !item_had_blank && parse_list_marker(cur).is_none() && parse_atx_heading(cur).is_none() && parse_fence_open(cur).is_none() && !is_thematic_break(cur) {
+                        item_lines.push(trim_spaces_tabs(cur))
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                let task = TaskCheck.None
+                if !item_lines.is_empty() {
+                    let f0 = item_lines[0]
+                    if f0.starts_with("[ ] ") || f0 == "[ ]" {
+                        task = .Unchecked
+                        let fb: [u8] = f0
+                        item_lines[0] = if fb.len() > 4 { std.text.from_utf8_lossy(fb[4..fb.len()]) } else { "" }
+                    } else if f0.starts_with("[x] ") || f0.starts_with("[X] ") || f0 == "[x]" || f0 == "[X]" {
+                        task = .Checked
+                        let fb: [u8] = f0
+                        item_lines[0] = if fb.len() > 4 { std.text.from_utf8_lossy(fb[4..fb.len()]) } else { "" }
+                    }
+                }
+                let sub = parse_blocks(item_lines, mut st, depth + 1, base_line + i)?
+                items.push(ListItem { task, blocks: move sub })
+            }
+            blocks.push(.List { ordered: first_m.ordered, start: first_m.start, tight, items: move items })
+            continue
+        }
+        if lead >= 4 || line.starts_with("\t") {
+            let code_lines: Vec<str> = []
+            while i < lines.len() {
+                let cur = lines[i]
+                if is_blank_line(cur) {
+                    code_lines.push("")
+                    i += 1
+                } else if count_leading_spaces(cur) >= 4 || cur.starts_with("\t") {
+                    code_lines.push(strip_leading_indent(cur, 4))
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            while !code_lines.is_empty() && is_blank_line(code_lines[code_lines.len() - 1]) {
+                code_lines.truncate(code_lines.len() - 1)
+            }
+            let joined = std.text.join(code_lines, "\n")
+            joined.push("\n")
+            blocks.push(.CodeBlock { info: "", code: move joined })
+            continue
+        }
+        if line.contains("|") && i + 1 < lines.len() {
+            let hdr_cells = split_table_cells(line)
+            if parse_table_delimiter_row(lines[i + 1], hdr_cells.len()) is .Some(aligns) {
+                let header: Vec<Vec<Inline>> = []
+                for hc in hdr_cells {
+                    header.push(parse_inlines(hc, mut st, 0, false))
+                }
+                i += 2
+                let rows: Vec<Vec<Vec<Inline>>> = []
+                let ncols = aligns.len()
+                while i < lines.len() && !is_blank_line(lines[i]) && lines[i].contains("|") {
+                    let raw_cells = split_table_cells(lines[i])
+                    let row: Vec<Vec<Inline>> = []
+                    let cidx: u64 = 0
+                    while cidx < ncols {
+                        if cidx < raw_cells.len() {
+                            row.push(parse_inlines(raw_cells[cidx], mut st, 0, false))
+                        } else {
+                            row.push([])
+                        }
+                        cidx += 1
+                    }
+                    rows.push(move row)
+                    i += 1
+                }
+                blocks.push(.Table { aligns: move aligns, header: move header, rows: move rows })
+                continue
+            }
+        }
+        let plines: Vec<str> = [trim_spaces_tabs(line)]
+        i += 1
+        while i < lines.len() {
+            let cur = lines[i]
+            if is_blank_line(cur)
+                || parse_atx_heading(cur).is_some()
+                || parse_fence_open(cur).is_some()
+                || is_thematic_break(cur)
+                || parse_list_marker(cur).is_some()
+                || detect_html_block_type(cur) != 0
+            {
+                break
+            }
+            let cl = count_leading_spaces(cur)
+            let cb: [u8] = cur
+            if cl <= 3 && cl < cb.len() && cb[cl] == 62 {
+                break
+            }
+            plines.push(trim_spaces_tabs(cur))
+            i += 1
+        }
+        let para_src = std.text.join(plines, "\n")
+        let inlines = parse_inlines(para_src, mut st, 0, false)
+        blocks.push(.Paragraph(move inlines))
+    }
+    blocks
+}
+
+priv fn assign_heading_ids(move blocks: Vec<Block>, mut st: MdState, add_to_toc: bool) -> Vec<Block> {
+    let out: Vec<Block> = Vec.with_capacity(blocks.len())
+    for blk in move blocks {
+        match move blk {
+            .Heading { level, id: _, plain, inlines } => {
+                let id = alloc_heading_id(mut st, plain)
+                if add_to_toc {
+                    st.toc.push(TocEntry { level, id: id.clone(), text: plain.clone() })
+                }
+                out.push(Block.Heading { level, id, plain, inlines })
+            }
+            .BlockQuote(sub) => {
+                let updated = assign_heading_ids(move sub, mut st, add_to_toc)
+                out.push(Block.BlockQuote(move updated))
+            }
+            .List { ordered, start, tight, items } => {
+                let new_items: Vec<ListItem> = Vec.with_capacity(items.len())
+                for it in move items {
+                    let updated = assign_heading_ids(move it.blocks, mut st, add_to_toc)
+                    new_items.push(ListItem { task: it.task, blocks: move updated })
+                }
+                out.push(Block.List { ordered, start, tight, items: move new_items })
+            }
+            other => out.push(move other),
+        }
+    }
+    out
+}
+
+priv fn absolutize_feed_url(url: str, opts: MarkdownOptions) -> str {
+    let b: [u8] = url
+    if b.is_empty() || b[0] != 47 {
+        return url.clone()
+    }
+    if b.len() >= 2 && (b[1] == 47 || b[1] == 92) {
+        return url.clone()
+    }
+    if opts.base_path.is_empty() {
+        let out = opts.origin.clone()
+        out.push(url)
+        return out
+    }
+    let prefix = "${opts.base_path}/"
+    if url == opts.base_path || url.starts_with(prefix) {
+        let out = opts.origin.clone()
+        out.push(url)
+        out
+    } else {
+        let out = opts.base_url.clone()
+        out.push(url)
+        out
+    }
+}
+
+priv fn render_inlines_into(inlines: Vec<Inline>, opts: MarkdownOptions, absolutize: bool, mut out: std.bytes.Bytes) {
+    for node in inlines {
+        match node {
+            .Text(s) => escape_html_into(s, mut out),
+            .Code(s) => {
+                out.push_str("<code>")
+                escape_html_into(s, mut out)
+                out.push_str("</code>")
+            }
+            .Em(ch) => {
+                out.push_str("<em>")
+                render_inlines_into(ch, opts, absolutize, mut out)
+                out.push_str("</em>")
+            }
+            .Strong(ch) => {
+                out.push_str("<strong>")
+                render_inlines_into(ch, opts, absolutize, mut out)
+                out.push_str("</strong>")
+            }
+            .Del(ch) => {
+                out.push_str("<del>")
+                render_inlines_into(ch, opts, absolutize, mut out)
+                out.push_str("</del>")
+            }
+            .Link { dest, title, children } => {
+                let final_dest = if absolutize { absolutize_feed_url(dest, opts) } else { dest.clone() }
+                out.push_str("<a href=\"")
+                escape_html_into(final_dest, mut out)
+                out.push_str("\"")
+                if !title.is_empty() {
+                    out.push_str(" title=\"")
+                    escape_html_into(title, mut out)
+                    out.push_str("\"")
+                }
+                out.push_str(">")
+                render_inlines_into(children, opts, absolutize, mut out)
+                out.push_str("</a>")
+            }
+            .Image { dest, title, alt } => {
+                let final_dest = if absolutize { absolutize_feed_url(dest, opts) } else { dest.clone() }
+                out.push_str("<img src=\"")
+                escape_html_into(final_dest, mut out)
+                out.push_str("\" alt=\"")
+                escape_html_into(alt, mut out)
+                out.push_str("\"")
+                if !title.is_empty() {
+                    out.push_str(" title=\"")
+                    escape_html_into(title, mut out)
+                    out.push_str("\"")
+                }
+                out.push_str(">")
+            }
+            .RawHtml(s) => {
+                if opts.allow_raw_html {
+                    out.push_str(s)
+                } else {
+                    escape_html_into(s, mut out)
+                }
+            }
+            .HardBreak => out.push_str("<br>\n"),
+            .SoftBreak => out.push_byte(10),
+            .FootnoteRef { id, num, occ } => {
+                out.push_str("<sup class=\"footnote-ref\"><a href=\"#fn-")
+                escape_html_into(id, mut out)
+                out.push_str("\" id=\"fnref-")
+                escape_html_into(id, mut out)
+                if occ > 1 {
+                    out.push_byte(45)
+                    out.push_u64(occ)
+                }
+                out.push_str("\">")
+                out.push_u64(num)
+                out.push_str("</a></sup>")
+            }
+        }
+    }
+}
+
+priv fn push_table_align_attr(al: TableAlign, mut out: std.bytes.Bytes) {
+    match al {
+        .None => {}
+        .Left => out.push_str(" class=\"align-left\""),
+        .Center => out.push_str(" class=\"align-center\""),
+        .Right => out.push_str(" class=\"align-right\""),
+    }
+}
+
+priv fn render_blocks_into(blocks: Vec<Block>, opts: MarkdownOptions, absolutize: bool, tight_para: bool, mut out: std.bytes.Bytes) {
+    for blk in blocks {
+        match blk {
+            .Heading { level, id, inlines, .. } => {
+                out.push_str("<h")
+                out.push_u64(level)
+                out.push_str(" id=\"")
+                escape_html_into(id, mut out)
+                out.push_str("\">")
+                render_inlines_into(inlines, opts, absolutize, mut out)
+                out.push_str("</h")
+                out.push_u64(level)
+                out.push_str(">\n")
+            }
+            .Paragraph(inlines) => {
+                if tight_para {
+                    render_inlines_into(inlines, opts, absolutize, mut out)
+                } else {
+                    out.push_str("<p>")
+                    render_inlines_into(inlines, opts, absolutize, mut out)
+                    out.push_str("</p>\n")
+                }
+            }
+            .CodeBlock { info, code } => {
+                highlight_code_into(code, info, mut out)
+            }
+            .ThematicBreak => out.push_str("<hr>\n"),
+            .RawHtml(s) => {
+                if opts.allow_raw_html {
+                    out.push_str(s)
+                    out.push_byte(10)
+                } else {
+                    out.push_str("<p>")
+                    escape_html_into(s, mut out)
+                    out.push_str("</p>\n")
+                }
+            }
+            .BlockQuote(sub) => {
+                out.push_str("<blockquote>\n")
+                render_blocks_into(sub, opts, absolutize, false, mut out)
+                out.push_str("</blockquote>\n")
+            }
+            .List { ordered, start, tight, items } => {
+                if ordered {
+                    if start != 1 {
+                        out.push_str("<ol start=\"")
+                        out.push_u64(start)
+                        out.push_str("\">\n")
+                    } else {
+                        out.push_str("<ol>\n")
+                    }
+                } else {
+                    out.push_str("<ul>\n")
+                }
+                for it in items {
+                    out.push_str("<li>")
+                    match it.task {
+                        .None => {}
+                        .Unchecked => out.push_str("<input type=\"checkbox\" disabled> "),
+                        .Checked => out.push_str("<input type=\"checkbox\" checked disabled> "),
+                    }
+                    let use_tight = tight && it.blocks.len() == 1 && (it.blocks[0] is .Paragraph(_))
+                    if !use_tight && !it.blocks.is_empty() {
+                        out.push_byte(10)
+                    }
+                    render_blocks_into(it.blocks, opts, absolutize, use_tight, mut out)
+                    out.push_str("</li>\n")
+                }
+                if ordered {
+                    out.push_str("</ol>\n")
+                } else {
+                    out.push_str("</ul>\n")
+                }
+            }
+            .Table { aligns, header, rows } => {
+                out.push_str("<table>\n<thead>\n<tr>\n")
+                let c: u64 = 0
+                while c < header.len() {
+                    out.push_str("<th")
+                    if c < aligns.len() {
+                        push_table_align_attr(aligns[c], mut out)
+                    }
+                    out.push_str(">")
+                    render_inlines_into(header[c], opts, absolutize, mut out)
+                    out.push_str("</th>\n")
+                    c += 1
+                }
+                out.push_str("</tr>\n</thead>\n")
+                if !rows.is_empty() {
+                    out.push_str("<tbody>\n")
+                    for row in rows {
+                        out.push_str("<tr>\n")
+                        let rc: u64 = 0
+                        while rc < row.len() {
+                            out.push_str("<td")
+                            if rc < aligns.len() {
+                                push_table_align_attr(aligns[rc], mut out)
+                            }
+                            out.push_str(">")
+                            render_inlines_into(row[rc], opts, absolutize, mut out)
+                            out.push_str("</td>\n")
+                            rc += 1
+                        }
+                        out.push_str("</tr>\n")
+                    }
+                    out.push_str("</tbody>\n")
+                }
+                out.push_str("</table>\n")
+            }
+        }
+    }
+}
+
+priv fn blocks_to_plain(blocks: Vec<Block>, mut out: std.bytes.Bytes) {
+    for blk in blocks {
+        match blk {
+            .Heading { inlines, .. } => {
+                inlines_to_plain(inlines, false, mut out)
+                out.push_byte(32)
+            }
+            .Paragraph(inlines) => {
+                inlines_to_plain(inlines, false, mut out)
+                out.push_byte(32)
+            }
+            .CodeBlock { code, .. } => {
+                out.push_str(code)
+                out.push_byte(32)
+            }
+            .BlockQuote(sub) => blocks_to_plain(sub, mut out),
+            .List { items, .. } => {
+                for it in items {
+                    blocks_to_plain(it.blocks, mut out)
+                }
+            }
+            .Table { header, rows, .. } => {
+                for cell in header {
+                    inlines_to_plain(cell, false, mut out)
+                    out.push_byte(32)
+                }
+                for row in rows {
+                    for cell in row {
+                        inlines_to_plain(cell, false, mut out)
+                        out.push_byte(32)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn count_words(plain: str) -> u64 {
+    let b: [u8] = plain
+    let words: u64 = 0
+    let in_word = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let ws = c == 32 || c == 9 || c == 10 || c == 13
+        if ws {
+            in_word = false
+        } else if !in_word {
+            words += 1
+            in_word = true
+        }
+        i += 1
+    }
+    words
+}
+
+priv fn collapse_ws_and_truncate(raw: str, max_scalars: u64) -> str {
+    let b: [u8] = raw
+    let norm = std.bytes.Bytes.with_capacity(b.len())
+    let in_ws = true
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if !in_ws {
+                norm.push_byte(32)
+                in_ws = true
+            }
+        } else {
+            norm.push_byte(c)
+            in_ws = false
+        }
+        i += 1
+    }
+    let nb = norm.view_of()
+    let nend = nb.len()
+    if nend > 0 && nb[nend - 1] == 32 {
+        nend -= 1
+    }
+    let clean = std.text.from_utf8_lossy(nb[0..nend])
+    let cb: [u8] = clean
+    let scalar_count: u64 = 0
+    let last_space_byte: u64 = 0
+    let cut_byte: u64 = cb.len()
+    let pos: u64 = 0
+    let truncated = false
+    while pos < cb.len() {
+        if scalar_count == max_scalars {
+            if cb[pos] == 32 {
+                last_space_byte = pos
+            }
+            cut_byte = pos
+            truncated = true
+            break
+        }
+        if cb[pos] == 32 {
+            last_space_byte = pos
+        }
+        let dec = std.text.decode_char(clean, pos)
+        if dec.len == 0 {
+            break
+        }
+        pos += dec.len
+        scalar_count += 1
+    }
+    if !truncated {
+        return clean
+    }
+    let final_end = if last_space_byte > 0 { last_space_byte } else { cut_byte }
+    std.text.from_utf8_lossy(cb[0..final_end])
+}
+
+priv fn render_footnotes_section(
+    fn_blocks: Vec<(UsedFootnote, Vec<Block>)>,
+    opts: MarkdownOptions,
+    absolutize: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if fn_blocks.is_empty() {
+        return
+    }
+    out.push_str("<section class=\"footnotes\">\n<ol>\n")
+    for entry in fn_blocks {
+        let uf = entry.0
+        out.push_str("<li id=\"fn-")
+        escape_html_into(uf.id, mut out)
+        out.push_str("\">\n")
+        render_blocks_into(entry.1, opts, absolutize, false, mut out)
+        let r: u64 = 1
+        while r <= uf.ref_count {
+            out.push_str("<a class=\"footnote-backref\" href=\"#fnref-")
+            escape_html_into(uf.id, mut out)
+            if r > 1 {
+                out.push_byte(45)
+                out.push_u64(r)
+            }
+            out.push_str("\">&#8617;</a>")
+            r += 1
+        }
+        out.push_str("\n</li>\n")
+    }
+    out.push_str("</ol>\n</section>\n")
+}
+
+priv fn render_markdown(raw_md: str, path: str, base_line: u64, opts: MarkdownOptions) -> MarkdownResult fails { Error } {
+    if raw_md.len() > MAX_TEXT_FILE_BYTES {
+        fail Error {
+            kind: .BudgetExceeded,
+            path: path.clone(),
+            line: base_line,
+            message: "Markdown input exceeds 16 MiB limit",
+        }
+    }
+    let src = strip_bom_and_normalize_lf(raw_md)
+    let st = MdState {
+        path: path.clone(),
+        opts: opts.clone(),
+        link_defs: std.Map.new(),
+        fn_defs: std.Map.new(),
+        used_fns: [],
+        used_fn_idx: std.Map.new(),
+        used_ids: std.Set.new(),
+        id_counters: std.Map.new(),
+        toc: [],
+    }
+    let all_lines = split_lines_owned(src)
+    let body_lines = extract_defs_and_body_lines(all_lines, mut st)
+    let parsed_blocks = parse_blocks(body_lines, mut st, 0, base_line)?
+
+    // Expand referenced footnote bodies in order of first reference (supporting footnote-to-footnote refs).
+    let raw_fn_blocks: Vec<(u64, Vec<Block>)> = []
+    let fn_idx: u64 = 0
+    while fn_idx < st.used_fns.len() {
+        let fn_id = st.used_fns[fn_idx].id.clone()
+        if st.fn_defs.lookup_str(fn_id) is .Some(body) {
+            let flines = split_lines_owned(body)
+            let fblks = parse_blocks(flines, mut st, 1, base_line)?
+            raw_fn_blocks.push((fn_idx, move fblks))
+        }
+        fn_idx += 1
+    }
+
+    // Reserve all footnote IDs before assigning heading IDs so headings never collide with footnotes.
+    for uf in st.used_fns {
+        st.used_ids.insert("fn-${uf.id}")
+        st.used_ids.insert("fnref-${uf.id}")
+        let r: u64 = 2
+        while r <= uf.ref_count {
+            st.used_ids.insert("fnref-${uf.id}-${r}")
+            r += 1
+        }
+    }
+    let blocks = assign_heading_ids(move parsed_blocks, mut st, true)
+
+    let fn_blocks: Vec<(UsedFootnote, Vec<Block>)> = Vec.with_capacity(raw_fn_blocks.len())
+    for entry in move raw_fn_blocks {
+        let fblks = assign_heading_ids(move entry.1, mut st, false)
+        fn_blocks.push((st.used_fns[entry.0].clone(), move fblks))
+    }
+
+    // First top-level paragraph excerpt.
+    let excerpt = ""
+    for blk in blocks {
+        if blk is .Paragraph(inlines) {
+            let pbuf = std.bytes.Bytes.new()
+            inlines_to_plain(inlines, false, mut pbuf)
+            excerpt = collapse_ws_and_truncate(std.text.from_utf8_lossy(pbuf.view_of()), 200)
+            break
+        }
+    }
+
+    // Word count & reading time.
+    let plain_all = std.bytes.Bytes.new()
+    blocks_to_plain(blocks, mut plain_all)
+    let words = count_words(std.text.from_utf8_lossy(plain_all.view_of()))
+    let reading_minutes = std.num.max(1u64, words.saturating_add(199u64) / 200u64)
+
+    // Emit site HTML and AST-absolutized feed HTML.
+    let html_buf = std.bytes.Bytes.with_capacity(src.len() + 64)
+    render_blocks_into(blocks, opts, false, false, mut html_buf)
+    render_footnotes_section(fn_blocks, opts, false, mut html_buf)
+
+    let feed_buf = std.bytes.Bytes.with_capacity(src.len() + 64)
+    render_blocks_into(blocks, opts, true, false, mut feed_buf)
+    render_footnotes_section(fn_blocks, opts, true, mut feed_buf)
+
+    MarkdownResult {
+        html: std.bytes.Bytes.into_str_lossy(move html_buf),
+        feed_html: std.bytes.Bytes.into_str_lossy(move feed_buf),
+        toc: st.toc,
+        excerpt,
+        words,
+        reading_minutes,
+    }
+}
