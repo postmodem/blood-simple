@@ -13,15 +13,15 @@ test "rejects empty site config" {
     match res {
         .Err(e) => {
             assert e.kind == .Config
-            assert std.text.show(e) == "site.toml:1: empty site.toml"
+            assert std.text.show(e) == "site.toml:1: missing required key 'title'"
         }
         .Ok(_) => assert false,
     }
 }
 
-test "accepts non-empty site config" {
+test "accepts valid site config" {
     let input = SiteInput {
-        config_toml: "title = \"demo\"\nbase_url = \"https://example.com\"\n",
+        config_toml: "title = \"demo\"\nbase_url = \"https://example.com/blog/\"\n",
         posts: [SourceFile { path: "hello.md", bytes: [] }],
         pages: [],
         templates: [],

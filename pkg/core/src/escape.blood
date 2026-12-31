@@ -1,0 +1,489 @@
+namespace blood_simple.core
+
+pub const MAX_TEXT_FILE_BYTES: u64 = 16777216
+
+priv fn strip_bom_and_normalize_lf(src: str) -> str {
+    let b: [u8] = src
+    let start: u64 = if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        3
+    } else {
+        0
+    }
+    let needs_work = start > 0
+    if !needs_work {
+        let i: u64 = 0
+        while i < b.len() {
+            if b[i] == 13 {
+                needs_work = true
+                break
+            }
+            i += 1
+        }
+    }
+    if !needs_work {
+        return src.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() - start)
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        if c == 13 {
+            out.push_byte(10)
+            if i + 1 < b.len() && b[i + 1] == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => src.clone()
+    }
+}
+
+priv fn escape_html_into(s: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = s
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 38 || c == 60 || c == 62 || c == 34 || c == 39 {
+            if i > seg {
+                out.push_bytes(b[seg..i])
+            }
+            if c == 38 {
+                out.push_str("&amp;")
+            } else if c == 60 {
+                out.push_str("&lt;")
+            } else if c == 62 {
+                out.push_str("&gt;")
+            } else if c == 34 {
+                out.push_str("&quot;")
+            } else {
+                out.push_str("&#39;")
+            }
+            seg = i + 1
+        }
+        i += 1
+    }
+    if seg < b.len() {
+        out.push_bytes(b[seg..b.len()])
+    }
+}
+
+priv fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    escape_html_into(s, mut out)
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn is_xml_forbidden_scalar(cp: u32) -> bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0D {
+        return false
+    }
+    if cp < 0x20 {
+        return true
+    }
+    cp == 0xFFFE || cp == 0xFFFF
+}
+
+priv fn strip_xml_invalid_into(s: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x80 {
+            if c == 9 || c == 10 || c == 13 || c >= 32 {
+                out.push_byte(c)
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            let cp: u32 = dec.c
+            let step = dec.len
+            if !is_xml_forbidden_scalar(cp) && i + step <= b.len() {
+                out.push_bytes(b[i..i + step])
+            }
+            i += if step > 0 { step } else { 1 }
+        }
+    }
+}
+
+priv fn escape_xml_into(s: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x80 {
+            if c == 38 {
+                out.push_str("&amp;")
+            } else if c == 60 {
+                out.push_str("&lt;")
+            } else if c == 62 {
+                out.push_str("&gt;")
+            } else if c == 34 {
+                out.push_str("&quot;")
+            } else if c == 39 {
+                out.push_str("&apos;")
+            } else if c == 9 || c == 10 || c == 13 || c >= 32 {
+                out.push_byte(c)
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            let cp: u32 = dec.c
+            let step = dec.len
+            if !is_xml_forbidden_scalar(cp) && i + step <= b.len() {
+                out.push_bytes(b[i..i + step])
+            }
+            i += if step > 0 { step } else { 1 }
+        }
+    }
+}
+
+priv fn escape_xml(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    escape_xml_into(s, mut out)
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn encode_cdata_into(s: str, mut out: std.bytes.Bytes) {
+    let clean = std.bytes.Bytes.with_capacity(s.len())
+    strip_xml_invalid_into(s, mut clean)
+    let b = clean.view_of()
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < b.len() {
+        if i + 2 < b.len() && b[i] == 93 && b[i + 1] == 93 && b[i + 2] == 62 {
+            if i > seg {
+                out.push_bytes(b[seg..i])
+            }
+            out.push_str("]]]]><![CDATA[>")
+            i += 3
+            seg = i
+        } else {
+            i += 1
+        }
+    }
+    if seg < b.len() {
+        out.push_bytes(b[seg..b.len()])
+    }
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+pub fn escape_toml_string(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c < 32 || c == 127 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_upper(c >> 4))
+            out.push_byte(hex_digit_upper(c & 0x0F))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "\"\""
+    }
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    let v = if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        0xFFFDu32
+    } else {
+        cp
+    }
+    if v <= 0x7F {
+        out.push_byte(v.to_u8())
+    } else if v <= 0x7FF {
+        out.push_byte((0xC0u32 | (v >> 6)).to_u8())
+        out.push_byte((0x80u32 | (v & 0x3Fu32)).to_u8())
+    } else if v <= 0xFFFF {
+        out.push_byte((0xE0u32 | (v >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((v >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (v & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (v >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((v >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((v >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (v & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+}
+
+priv fn is_ascii_lower_alnum(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+pub fn slugify(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let prev_dash = true
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if is_ascii_alnum(c) {
+            out.push_byte(ascii_lower_byte(c))
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45)
+            prev_dash = true
+        }
+        i += 1
+    }
+    let view_b = out.view_of()
+    let end = view_b.len()
+    if end > 0 && view_b[end - 1] == 45 {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(view_b[0..end])
+}
+
+pub fn is_valid_slug(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() {
+        return false
+    }
+    let prev_dash = true
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if is_ascii_lower_alnum(c) {
+            prev_dash = false
+        } else if c == 45 {
+            if prev_dash {
+                return false
+            }
+            prev_dash = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    !prev_dash
+}
+
+priv fn has_ascii_control(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 32 || c == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn trim_ascii_spaces(s: str) -> view str from { s } {
+    let b: [u8] = s
+    let lo: u64 = 0
+    while lo < b.len() && b[lo] == 32 {
+        lo += 1
+    }
+    let hi = b.len()
+    while hi > lo && b[hi - 1] == 32 {
+        hi -= 1
+    }
+    s[lo..hi]
+}
+
+priv fn starts_with_ignore_ascii_case(s: view str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len() < pb.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < pb.len() {
+        if ascii_lower_byte(sb[i]) != ascii_lower_byte(pb[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn find_scheme_colon(s: view str) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 58 {
+            return .Some(i)
+        }
+        if c == 47 || c == 63 || c == 35 {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_safe_link_url(raw: str) -> bool {
+    let trimmed = trim_ascii_spaces(raw)
+    let b: [u8] = trimmed
+    if b.is_empty() || has_ascii_control(b) {
+        return false
+    }
+    if find_scheme_colon(trimmed) is .Some(_) {
+        starts_with_ignore_ascii_case(trimmed, "http:")
+            || starts_with_ignore_ascii_case(trimmed, "https:")
+            || starts_with_ignore_ascii_case(trimmed, "mailto:")
+    } else {
+        true
+    }
+}
+
+priv fn is_safe_image_url(raw: str) -> bool {
+    let trimmed = trim_ascii_spaces(raw)
+    let b: [u8] = trimmed
+    if b.is_empty() || has_ascii_control(b) {
+        return false
+    }
+    if find_scheme_colon(trimmed) is .Some(_) {
+        starts_with_ignore_ascii_case(trimmed, "http:")
+            || starts_with_ignore_ascii_case(trimmed, "https:")
+            || starts_with_ignore_ascii_case(trimmed, "data:image/png;base64,")
+            || starts_with_ignore_ascii_case(trimmed, "data:image/jpeg;base64,")
+            || starts_with_ignore_ascii_case(trimmed, "data:image/gif;base64,")
+            || starts_with_ignore_ascii_case(trimmed, "data:image/webp;base64,")
+            || starts_with_ignore_ascii_case(trimmed, "data:image/avif;base64,")
+    } else {
+        true
+    }
+}
+
+priv struct ParsedBaseUrl {
+    origin: str,
+    base_url: str,
+    base_path: str,
+}
+
+priv fn parse_base_url(raw: str, err_path: str, line: u64) -> ParsedBaseUrl fails { Error } {
+    let b: [u8] = raw
+    if b.is_empty() {
+        fail Error { kind: .Config, path: err_path.clone(), line, message: "base_url must not be empty" }
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c <= 32 || c == 127 || c == 34 || c == 39 || c == 60 || c == 62 {
+            fail Error { kind: .Config, path: err_path.clone(), line, message: "base_url contains disallowed whitespace, quote, or control character" }
+        }
+        i += 1
+    }
+    let parsed = std.url.parse(raw) catch {
+        std.Malformed { .. } => fail Error {
+            kind: .Config,
+            path: err_path.clone(),
+            line,
+            message: "base_url is not a valid URL",
+        }
+    }
+    let scheme_ok = parsed.scheme == "http" || parsed.scheme == "https"
+    if !scheme_ok {
+        fail Error { kind: .Config, path: err_path.clone(), line, message: "base_url scheme must be http or https" }
+    }
+    if parsed.host.is_empty() {
+        fail Error { kind: .Config, path: err_path.clone(), line, message: "base_url must include a host" }
+    }
+    if !parsed.userinfo.is_empty() {
+        fail Error { kind: .Config, path: err_path.clone(), line, message: "base_url must not contain userinfo" }
+    }
+    if parsed.query.is_some() || parsed.fragment.is_some() {
+        fail Error { kind: .Config, path: err_path.clone(), line, message: "base_url must not contain a query string or fragment" }
+    }
+    let origin = parsed.origin()
+    let raw_path = parsed.path
+    let pb: [u8] = raw_path
+    let path_end = pb.len()
+    while path_end > 0 && pb[path_end - 1] == 47 {
+        path_end -= 1
+    }
+    let base_path = if path_end == 0 {
+        ""
+    } else {
+        std.text.from_utf8_slice(pb[0..path_end]) catch {
+            std.Malformed { .. } => fail Error {
+                kind: .InvalidUtf8,
+                path: err_path.clone(),
+                line,
+                message: "base_url path is not valid UTF-8",
+            }
+        }
+    }
+    let base_url = origin.clone()
+    base_url.push(base_path)
+    ParsedBaseUrl { origin, base_url, base_path }
+}
+
+priv fn normalize_rel_path(raw: str, err_path: str, line: u64) -> str fails { Error } {
+    let b: [u8] = raw
+    if b.is_empty() {
+        fail Error { kind: .PathEscape, path: err_path.clone(), line, message: "path must not be empty" }
+    }
+    if b[0] == 47 {
+        fail Error { kind: .PathEscape, path: err_path.clone(), line, message: "absolute path is not allowed" }
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 0 || c == 92 {
+            fail Error { kind: .PathEscape, path: err_path.clone(), line, message: "path contains disallowed backslash or NUL byte" }
+        }
+        i += 1
+    }
+    let parts = raw.split("/")
+    let clean: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            fail Error { kind: .PathEscape, path: err_path.clone(), line, message: "path traversal '..' is not allowed" }
+        }
+        clean.push(p.clone())
+    }
+    if clean.is_empty() {
+        fail Error { kind: .PathEscape, path: err_path.clone(), line, message: "path resolves to empty" }
+    }
+    std.text.join(clean, "/")
+}

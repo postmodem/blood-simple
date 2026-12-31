@@ -4,7 +4,16 @@ pub const VERSION: str = "0.1.0"
 
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
+    Toml,
     Config,
+    Frontmatter,
+    RouteCollision,
+    InvalidSlug,
+    Template,
+    InvalidUtf8,
+    PathEscape,
+    NestingLimit,
+    BudgetExceeded,
 }
 
 pub struct Error {
@@ -53,16 +62,9 @@ pub struct BuildOutput {
 }
 
 pub fn build_site(input: SiteInput, options: BuildOptions) -> BuildOutput fails { Error } {
-    if input.config_toml.trim().is_empty() {
-        fail Error {
-            kind: .Config,
-            path: "site.toml",
-            line: 1,
-            message: "empty site.toml",
-        }
-    }
+    let cfg = parse_site_config(input.config_toml, options.base_url_override)?
+    let _ = cfg.title
     let _ = options.include_drafts
-    let _ = options.base_url_override
     let _ = input.templates.len()
     let _ = input.static_files.len()
     BuildOutput {
