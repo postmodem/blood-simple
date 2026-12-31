@@ -33,7 +33,7 @@ test "init new and build end-to-end against MemFs Clock.Test and Stdio.Capture" 
         // Advance clock to 2026-01-15T00:00:00Z (20468 days * 86400s)
         std.sys.Clock.Test.advance(std.time.seconds(20468 * 86400))
 
-        let init_code = run_cli(Cli.Init { dir: "site", force: false })
+        let init_code = run_init("site", false)
         assert init_code == 0
         assert std.sys.Fs.exists("site/site.toml")?
         assert std.sys.Fs.exists("site/content/posts/2026-01-15-hello-world.md")?
@@ -42,15 +42,15 @@ test "init new and build end-to-end against MemFs Clock.Test and Stdio.Capture" 
 
         // Non-empty init refused without --force; --force keeps unrelated files
         write_file_truncate("site/notes.txt", "keep me")?
-        assert run_cli(Cli.Init { dir: "site", force: false }) == 1
-        assert run_cli(Cli.Init { dir: "site", force: true }) == 0
+        assert run_init("site", false) == 1
+        assert run_init("site", true) == 0
         assert std.sys.Fs.read_text("site/notes.txt")? == "keep me"
 
         // new with TOML special chars & traversal refusal
-        let new_code = run_cli(Cli.New {
+        let new_code = run_new(NewOptions {
             title: "Quotes \"and\" \\ slashes",
             root: "site",
-            page: false,
+            is_page: false,
             slug: .Some("safe-post"),
             draft: false,
             series: .Some("My \"Series\""),
@@ -62,11 +62,11 @@ test "init new and build end-to-end against MemFs Clock.Test and Stdio.Capture" 
         assert created.contains("series = \"My \\\"Series\\\"\"")
 
         // Refuse duplicate file and traversal slug
-        assert run_cli(Cli.New { title: "Dup", root: "site", page: false, slug: .Some("safe-post"), draft: false, series: .None, tags: .None }) == 1
-        assert run_cli(Cli.New { title: "Bad", root: "site", page: false, slug: .Some("../escape"), draft: false, series: .None, tags: .None }) == 1
+        assert run_new(NewOptions { title: "Dup", root: "site", is_page: false, slug: .Some("safe-post"), draft: false, series: .None, tags: .None }) == 1
+        assert run_new(NewOptions { title: "Bad", root: "site", is_page: false, slug: .Some("../escape"), draft: false, series: .None, tags: .None }) == 1
 
         // Full build into dist/
-        let build_code = run_cli(Cli.Build {
+        let build_code = run_build(BuildCliArgs {
             root: "site",
             output: .None,
             drafts: false,
@@ -89,28 +89,28 @@ test "init new and build end-to-end against MemFs Clock.Test and Stdio.Capture" 
 test "build-before-clean preserves existing dist on error and safe-clean refuses dangerous targets" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Test } {
         std.sys.Clock.Test.advance(std.time.seconds(20468 * 86400))
-        assert run_cli(Cli.Init { dir: "site", force: false }) == 0
-        assert run_cli(Cli.Build { root: "site", output: .None, drafts: false, base_url: .None, clean: true }) == 0
+        assert run_init("site", false) == 0
+        assert run_build(BuildCliArgs { root: "site", output: .None, drafts: false, base_url: .None, clean: true }) == 0
         assert std.sys.Fs.exists("site/dist/index.html")?
 
         // Corrupt a post -> build fails, existing dist/index.html is preserved
         write_file_truncate("site/content/posts/broken.md", "+++\ntitle = \n+++\n")?
-        assert run_cli(Cli.Build { root: "site", output: .None, drafts: false, base_url: .None, clean: true }) == 1
+        assert run_build(BuildCliArgs { root: "site", output: .None, drafts: false, base_url: .None, clean: true }) == 1
         assert std.sys.Fs.exists("site/dist/index.html")?
 
         // Fix post, test safe-clean refusals
         std.sys.Fs.remove("site/content/posts/broken.md")?
-        assert run_cli(Cli.Build { root: "site", output: .Some("site"), drafts: false, base_url: .None, clean: true }) == 1
-        assert run_cli(Cli.Build { root: "site", output: .Some("site/content"), drafts: false, base_url: .None, clean: true }) == 1
+        assert run_build(BuildCliArgs { root: "site", output: .Some("site"), drafts: false, base_url: .None, clean: true }) == 1
+        assert run_build(BuildCliArgs { root: "site", output: .Some("site/content"), drafts: false, base_url: .None, clean: true }) == 1
 
         // Non-empty external dir without marker is refused
         write_file_truncate("other/precious.txt", "do not delete")?
-        assert run_cli(Cli.Build { root: "site", output: .Some("other"), drafts: false, base_url: .None, clean: true }) == 1
+        assert run_build(BuildCliArgs { root: "site", output: .Some("other"), drafts: false, base_url: .None, clean: true }) == 1
         assert std.sys.Fs.exists("other/precious.txt")?
 
         // Empty/new external dir gets marker and subsequent clean rebuild succeeds
-        assert run_cli(Cli.Build { root: "site", output: .Some("ext-out"), drafts: false, base_url: .None, clean: true }) == 0
+        assert run_build(BuildCliArgs { root: "site", output: .Some("ext-out"), drafts: false, base_url: .None, clean: true }) == 0
         assert std.sys.Fs.exists("ext-out/.blood-simple-output")?
-        assert run_cli(Cli.Build { root: "site", output: .Some("ext-out"), drafts: false, base_url: .None, clean: true }) == 0
+        assert run_build(BuildCliArgs { root: "site", output: .Some("ext-out"), drafts: false, base_url: .None, clean: true }) == 0
     }
 }

@@ -1,0 +1,1012 @@
+namespace blood_simple
+
+priv const MAX_HTTP_HEADER_BYTES: u64 = 16384
+priv const MAX_HTTP_HEADERS: u64 = 64
+priv const MAX_CONCURRENT_SOCKETS: u64 = 64
+priv const MAX_SSE_CLIENTS: u64 = 32
+priv const HEADER_TIMEOUT_NS: u64 = 5000000000
+priv const MAX_SSE_OUTBOX_BYTES: u64 = 65536
+priv const SERVE_LISTENER_TOKEN: u64 = 9223372036854775808
+
+priv const LIVERELOAD_SNIPPET: str = r#"<script>(function(){var es=new EventSource('/__livereload');var b=null;es.addEventListener('reload',function(){location.reload();});es.addEventListener('error',function(e){if(!e.data)return;try{var m=JSON.parse(e.data).message;if(!b){b=document.createElement('pre');b.setAttribute('data-blood-simple-error','1');document.body.prepend(b);}b.textContent='Build error: '+m;}catch(_){}});})();</script>"#
+
+@derive(std.Json)
+priv struct SseErrorPayload {
+    message: str,
+}
+
+@derive(Copy, Eq)
+priv enum ConnState {
+    ReadingRequest,
+    WritingResponse,
+    SseClient,
+}
+
+priv struct HeaderPair {
+    name: str,
+    value: str,
+}
+
+priv struct ServeOptions {
+    root: str,
+    host: str,
+    port: u16,
+    poll_ms: u64,
+    base_url: Option<str>,
+    no_drafts: bool,
+    no_reload: bool,
+}
+
+priv struct ServePolicy {
+    bind_host: str,
+    port: u16,
+    is_loopback: bool,
+    extra_allowed_host: Option<str>,
+    reload_enabled: bool,
+}
+
+priv struct ClientConn {
+    fd: i32,
+    state: ConnState,
+    accepted_ns: u64,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+}
+
+priv enum HttpDecision {
+    Respond(std.bytes.Bytes),
+    UpgradeSse(std.bytes.Bytes),
+}
+
+priv fn ascii_lower_b(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+priv fn is_valid_bind_host(host: str) -> bool {
+    let b: [u8] = host
+    if b.is_empty() || b.len() > 253 {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+            || c == 46 || c == 45 || c == 58
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    let lw = std.text.ascii_lower_str(host)
+    lw == "127.0.0.1" || lw == "localhost" || lw == "::1" || lw == "[::1]"
+}
+
+priv fn format_serve_base_url(host: str, port: u16) -> str {
+    if host.contains(":") && !host.starts_with("[") {
+        "http://[$host]:$port"
+    } else {
+        "http://$host:$port"
+    }
+}
+
+priv fn format_sse_error_event(msg: str) -> str {
+    let json = std.json.encode(SseErrorPayload { message: msg.clone() })
+    "event: error\ndata: $json\n\n"
+}
+
+priv fn format_sse_reload_event(gen: u64) -> str {
+    "event: reload\ndata: $gen\n\n"
+}
+
+priv fn find_last_body_close(body: [u8]) -> Option<u64> {
+    let needle: [u8] = "</body>"
+    if body.len() < needle.len() {
+        return .None
+    }
+    let pos = body.len() - needle.len()
+    loop (i: u64 = pos) {
+        let matched = true
+        let k: u64 = 0
+        while k < needle.len() {
+            if ascii_lower_b(body[i + k]) != needle[k] {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched {
+            break .Some(i)
+        }
+        if i == 0 {
+            break .None
+        }
+        continue(i - 1)
+    }
+}
+
+priv fn inject_livereload_html(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + LIVERELOAD_SNIPPET.len())
+    if find_last_body_close(body) is .Some(idx) {
+        out.push_bytes(body[0..idx])
+        out.push_str(LIVERELOAD_SNIPPET)
+        out.push_bytes(body[idx..body.len()])
+    } else {
+        out.push_bytes(body)
+        out.push_str(LIVERELOAD_SNIPPET)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn content_type_for_path(path: str) -> str {
+    let base = std.mime.from_path(path) ?? "application/octet-stream"
+    if base.starts_with("text/") || base == "application/atom+xml" || base == "application/rss+xml" || base == "application/xml" {
+        "$base; charset=utf-8"
+    } else {
+        base
+    }
+}
+
+priv fn build_http_response(
+    status_line: str,
+    content_type: str,
+    extra_header: Option<str>,
+    body: [u8],
+    is_head: bool,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 + if is_head { 0 } else { body.len() })
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status_line)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nConnection: close\r\n")
+    if extra_header is .Some(h) {
+        out.push_str(h)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !is_head {
+        out.push_bytes(body)
+    }
+    out
+}
+
+priv fn build_plain_error(status_line: str, msg: str, extra_header: Option<str>, is_head: bool) -> std.bytes.Bytes {
+    build_http_response(status_line, "text/plain; charset=utf-8", extra_header, msg, is_head)
+}
+
+priv fn extract_host_name(raw_host: str) -> Option<str> {
+    let t = raw_host.trim()
+    let b: [u8] = t
+    if b.is_empty() {
+        return .None
+    }
+    if b[0] == 91 {
+        let close = t.find("]") catch { NotFound { .. } => return .None }
+        let after = close + 1
+        if after < b.len() && b[after] != 58 {
+            return .None
+        }
+        return .Some(std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..after])))
+    }
+    let colon = try t.find(":")
+    if colon is .Ok(cpos) {
+        .Some(std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..cpos])))
+    } else {
+        .Some(std.text.ascii_lower_str(t))
+    }
+}
+
+priv fn is_host_allowed(policy: ServePolicy, host_val: str) -> bool {
+    let .Some(hname) = extract_host_name(host_val) else { return false }
+    if policy.is_loopback {
+        if hname == "127.0.0.1" || hname == "localhost" || hname == "[::1]" {
+            return true
+        }
+    } else {
+        let bind_norm = if policy.bind_host.contains(":") && !policy.bind_host.starts_with("[") {
+            "[${std.text.ascii_lower_str(policy.bind_host)}]"
+        } else {
+            std.text.ascii_lower_str(policy.bind_host)
+        }
+        if hname == bind_norm {
+            return true
+        }
+    }
+    if policy.extra_allowed_host is .Some(extra) {
+        if hname == std.text.ascii_lower_str(extra) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_origin_allowed(policy: ServePolicy, origin_val: str) -> bool {
+    let t = origin_val.trim()
+    if !t.starts_with("http://") {
+        return false
+    }
+    let tb: [u8] = t
+    let authority = std.text.from_utf8_lossy(tb[7..tb.len()])
+    if authority.contains("/") || authority.contains(" ") {
+        return false
+    }
+    let port_suffix = ":${policy.port}"
+    if !authority.ends_with(port_suffix) {
+        return false
+    }
+    is_host_allowed(policy, authority)
+}
+
+priv fn validate_and_decode_target(raw_target: str) -> Option<str> {
+    let tb: [u8] = raw_target
+    if tb.is_empty() || tb[0] != 47 {
+        return .None
+    }
+    let i: u64 = 0
+    let path_end = tb.len()
+    while i < tb.len() {
+        let c = tb[i]
+        if c <= 32 || c >= 127 || c == 35 || c == 92 {
+            return .None
+        }
+        if c == 63 && path_end == tb.len() {
+            path_end = i
+        }
+        i += 1
+    }
+    let raw_path = std.text.from_utf8_lossy(tb[0..path_end])
+    let pb: [u8] = raw_path
+    let k: u64 = 0
+    while k < pb.len() {
+        if pb[k] == 37 {
+            if k + 2 >= pb.len() {
+                return .None
+            }
+            let h1 = ascii_lower_b(pb[k + 1])
+            let h2 = ascii_lower_b(pb[k + 2])
+            if (h1 == 50 && h2 == 102) || (h1 == 53 && h2 == 99) || (h1 == 48 && h2 == 48) {
+                return .None
+            }
+        }
+        k += 1
+    }
+
+    let raw_segs = raw_path.split("/")
+    let clean_segs: Vec<str> = []
+    for seg in raw_segs {
+        if seg.is_empty() {
+            continue
+        }
+        let decoded = ""
+        let ok = try {
+            std.url.decode_segment(seg, mut decoded)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if !ok {
+            return .None
+        }
+        if decoded == "." || decoded == ".." {
+            return .None
+        }
+        let db: [u8] = decoded
+        let j: u64 = 0
+        while j < db.len() {
+            if db[j] < 32 || db[j] == 127 || db[j] == 47 || db[j] == 92 {
+                return .None
+            }
+            j += 1
+        }
+        clean_segs.push(move decoded)
+    }
+    if clean_segs.is_empty() {
+        .Some("")
+    } else {
+        .Some(std.text.join(clean_segs, "/"))
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < buf.len() {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn handle_http_request(
+    raw_headers: [u8],
+    policy: ServePolicy,
+    output: blood_simple.core.BuildOutput,
+    sse_count: u64,
+) -> HttpDecision {
+    let text = std.text.from_utf8_slice(raw_headers) catch {
+        std.Malformed { .. } => return .Respond(build_plain_error("400 Bad Request", "Malformed request\n", .None, false))
+    }
+    let lines = text.split("\r\n")
+    if lines.is_empty() {
+        return .Respond(build_plain_error("400 Bad Request", "Empty request\n", .None, false))
+    }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() != 3 {
+        return .Respond(build_plain_error("400 Bad Request", "Malformed request line\n", .None, false))
+    }
+    let method = req_parts[0]
+    let target = req_parts[1]
+    let version = req_parts[2]
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .Respond(build_plain_error("400 Bad Request", "Unsupported HTTP version\n", .None, false))
+    }
+    let is_head = method == "HEAD"
+    if method != "GET" && !is_head {
+        return .Respond(build_plain_error("405 Method Not Allowed", "Method Not Allowed\n", .Some("Allow: GET, HEAD"), false))
+    }
+
+    let headers: Vec<HeaderPair> = []
+    let li: u64 = 1
+    while li < lines.len() {
+        let line = lines[li]
+        if line.is_empty() {
+            break
+        }
+        if headers.len() >= MAX_HTTP_HEADERS {
+            return .Respond(build_plain_error("431 Request Header Fields Too Large", "Too many headers\n", .None, is_head))
+        }
+        let colon = line.find(":") catch {
+            NotFound { .. } => return .Respond(build_plain_error("400 Bad Request", "Malformed header\n", .None, is_head))
+        }
+        let lb: [u8] = line
+        let name = std.text.from_utf8_lossy(lb[0..colon])
+        let value = std.text.from_utf8_lossy(lb[colon + 1..lb.len()]).trim()
+        if name.is_empty() || name.contains(" ") || name.contains("\t") {
+            return .Respond(build_plain_error("400 Bad Request", "Malformed header name\n", .None, is_head))
+        }
+        headers.push(HeaderPair { name, value })
+        li += 1
+    }
+
+    let host_count: u64 = 0
+    let host_val = ""
+    let origin_val: Option<str> = .None
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "host") {
+            host_count += 1
+            host_val = h.value.clone()
+        } else if std.text.eq_ignore_ascii_case(h.name, "origin") {
+            origin_val = .Some(h.value.clone())
+        } else if std.text.eq_ignore_ascii_case(h.name, "transfer-encoding") {
+            return .Respond(build_plain_error("400 Bad Request", "Transfer-Encoding not allowed\n", .None, is_head))
+        } else if std.text.eq_ignore_ascii_case(h.name, "content-length") {
+            if h.value != "0" {
+                return .Respond(build_plain_error("413 Content Too Large", "Request body not allowed\n", .None, is_head))
+            }
+        }
+    }
+    if host_count != 1 {
+        return .Respond(build_plain_error("400 Bad Request", "Missing or duplicate Host header\n", .None, is_head))
+    }
+    if !is_host_allowed(policy, host_val) {
+        return .Respond(build_plain_error("403 Forbidden", "Forbidden Host\n", .None, is_head))
+    }
+
+    let .Some(clean_path) = validate_and_decode_target(target) else {
+        return .Respond(build_plain_error("400 Bad Request", "Invalid request path\n", .None, is_head))
+    }
+
+    if clean_path == "__livereload" && !is_head {
+        if !policy.reload_enabled {
+            return .Respond(build_plain_error("404 Not Found", "Live reload disabled\n", .None, false))
+        }
+        if origin_val is .Some(orig) {
+            if !is_origin_allowed(policy, orig) {
+                return .Respond(build_plain_error("403 Forbidden", "Forbidden Origin\n", .None, false))
+            }
+        }
+        if sse_count >= MAX_SSE_CLIENTS {
+            return .Respond(build_plain_error("503 Service Unavailable", "Too many live-reload clients\n", .None, false))
+        }
+        let sse_hdr = std.bytes.Bytes.new()
+        sse_hdr.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\n\r\n: connected\n\n")
+        return .UpgradeSse(move sse_hdr)
+    }
+
+    let matched_key: Option<str> = if clean_path.is_empty() {
+        if output.files.get_view("index.html").is_some() { .Some("index.html") } else { .None }
+    } else if output.files.get_view(clean_path).is_some() {
+        .Some(clean_path.clone())
+    } else {
+        let dir_idx = "$clean_path/index.html"
+        if output.files.get_view(dir_idx).is_some() { .Some(move dir_idx) } else { .None }
+    }
+
+    if matched_key is .Some(k) {
+        if output.files.get_view(k) is .Some(raw_bytes) {
+            let ct = content_type_for_path(k)
+            if policy.reload_enabled && ct.starts_with("text/html") {
+                let injected = inject_livereload_html(raw_bytes.view_of())
+                return .Respond(build_http_response("200 OK", ct, .None, injected.view_of(), is_head))
+            }
+            return .Respond(build_http_response("200 OK", ct, .None, raw_bytes.view_of(), is_head))
+        }
+    }
+
+    if output.files.get_view("404.html") is .Some(nf_bytes) {
+        let body_vec = if policy.reload_enabled {
+            inject_livereload_html(nf_bytes.view_of())
+        } else {
+            nf_bytes.view_of().to_vec()
+        }
+        return .Respond(build_http_response("404 Not Found", "text/html; charset=utf-8", .None, body_vec.view_of(), is_head))
+    }
+    .Respond(build_plain_error("404 Not Found", "Not Found\n", .None, is_head))
+}
+
+priv fn append_dir_fingerprint(dir_path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return
+    }
+    let entries = std.fs_ops.walk_dir(dir_path) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.depth > MAX_WALK_DEPTH {
+            continue
+        }
+        let st_res = try std.sys.Fs.stat(e.path)
+        if st_res is .Ok(st) {
+            out.push_str(e.path)
+            out.push_byte(58)
+            out.push_u64(st.len)
+            out.push_byte(58)
+            out.push_i64(st.modified.ns)
+            out.push_byte(10)
+        }
+    }
+}
+
+priv fn compute_watch_fingerprint(root: str, layout: blood_simple.core.SiteLayoutConfig) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let cfg_path = std.path.join(root, "site.toml")
+    let st_res = try std.sys.Fs.stat(cfg_path)
+    if st_res is .Ok(st) {
+        out.push_str(cfg_path)
+        out.push_byte(58)
+        out.push_u64(st.len)
+        out.push_byte(58)
+        out.push_i64(st.modified.ns)
+        out.push_byte(10)
+    }
+    append_dir_fingerprint(std.path.join(root, layout.posts_dir), mut out)
+    if layout.pages_dir != layout.posts_dir {
+        let pages_path = std.path.join(root, layout.pages_dir)
+        let p_exists = std.sys.Fs.exists(pages_path) catch { std.sys.IoError { .. } => false }
+        if p_exists {
+            let entries = std.sys.Fs.list(pages_path) catch { std.sys.IoError { .. } => [] }
+            for e in entries {
+                if e.name.ends_with(".md") {
+                    let full = std.path.join(pages_path, e.name)
+                    let pst = try std.sys.Fs.stat(full)
+                    if pst is .Ok(st) {
+                        out.push_str(full)
+                        out.push_byte(58)
+                        out.push_u64(st.len)
+                        out.push_byte(58)
+                        out.push_i64(st.modified.ns)
+                        out.push_byte(10)
+                    }
+                }
+            }
+        }
+    }
+    append_dir_fingerprint(std.path.join(root, "templates"), mut out)
+    append_dir_fingerprint(std.path.join(root, "static"), mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn serve_close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn serve_watch_token(mut poll: std.sys.Poller, fd: i32, raw_tok: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: raw_tok }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+}
+
+priv fn serve_watch_client(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    serve_watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn resolve_bind_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { AppError } {
+    let parsed = try std.sys.IpAddr.parse(host)
+    if parsed is .Ok(ip) {
+        return match ip {
+            .V4(v4) => std.sys.SocketAddr.v4(v4, port),
+            .V6(v6) => std.sys.SocketAddr.v6(v6, port),
+        }
+    }
+    let resolved = std.sys.Dns.resolve(host) catch {
+        _ => fail app_err(host, "failed to resolve host")
+    }
+    if resolved.is_empty() {
+        fail app_err(host, "DNS returned no addresses for host")
+    }
+    let ip = std.sys.IpAddr.parse(resolved[0]) catch {
+        std.Malformed { .. } => fail app_err(host, "DNS returned invalid IP address")
+    }
+    match ip {
+        .V4(v4) => std.sys.SocketAddr.v4(v4, port),
+        .V6(v6) => std.sys.SocketAddr.v6(v6, port),
+    }
+}
+
+priv struct ServerRuntime {
+    listener_fd: i32,
+    policy: ServePolicy,
+    output: blood_simple.core.BuildOutput,
+    layout: blood_simple.core.SiteLayoutConfig,
+    conns: Vec<ClientConn>,
+    generation: u64,
+    last_fp: str,
+    pending_fp: Option<str>,
+    next_poll_ns: u64,
+    poll_interval_ns: u64,
+}
+
+priv fn count_sse_clients(conns: Vec<ClientConn>) -> u64 {
+    let n: u64 = 0
+    for c in conns {
+        if c.state == .SseClient {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn flush_client_outbox(mut poll: std.sys.Poller, mut c: ClientConn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
+    let sent: u64 = 0
+    let failed = false
+    while sent < c.outbox.len() {
+        let res = try std.sys.Net.send_from(f, c.outbox, sent)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    failed = true
+                    break
+                }
+                sent += n
+            }
+            .Err(err) => {
+                match err.kind {
+                    .WouldBlock => break,
+                    .Other(code) => {
+                        if code == std.os.EINTR {
+                            continue
+                        }
+                        failed = true
+                        break
+                    }
+                    _ => {
+                        failed = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if failed {
+        return false
+    }
+    if sent > 0 {
+        c.outbox.consume(sent)
+    }
+    if c.outbox.is_empty() {
+        if c.state == .WritingResponse {
+            return false
+        }
+        return serve_watch_client(mut poll, c.fd, std.sys.Interest.of(.Readable))
+    }
+    serve_watch_client(mut poll, c.fd, std.sys.Interest.of(.Writable))
+}
+
+priv fn remove_conn_at(mut conns: Vec<ClientConn>, idx: u64) {
+    if idx < conns.len() {
+        let _ = conns.remove(idx) catch {
+            NotFound { .. } => return,
+        }
+    }
+}
+
+priv fn broadcast_sse(mut rt: ServerRuntime, mut poll: std.sys.Poller, payload: str) needs { std.sys.Poll, std.sys.Net } {
+    let i: u64 = 0
+    while i < rt.conns.len() {
+        if rt.conns[i].state == .SseClient {
+            if rt.conns[i].outbox.len() + payload.len() > MAX_SSE_OUTBOX_BYTES {
+                let fd = rt.conns[i].fd
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                serve_close_fd(fd)
+                remove_conn_at(mut rt.conns, i)
+                continue
+            }
+            rt.conns[i].outbox.push_str(payload)
+            let alive = flush_client_outbox(mut poll, mut rt.conns[i])
+            if !alive {
+                let fd = rt.conns[i].fd
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                serve_close_fd(fd)
+                remove_conn_at(mut rt.conns, i)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn accept_pending_clients(mut rt: ServerRuntime, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(rt.listener_fd)
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client_fd) = accepted else { break }
+        let raw_fd = std.os.into_raw(move client_fd)
+        if rt.conns.len() >= MAX_CONCURRENT_SOCKETS {
+            let busy = build_plain_error("503 Service Unavailable", "Server busy\n", .None, false)
+            let f = std.os.from_raw(raw_fd)
+            let _ = std.sys.Net.send_from(f, busy, 0) catch { std.sys.IoError { .. } => 0 }
+            std.sys.Net.close_quiet(move f)
+            continue
+        }
+        if serve_watch_client(mut poll, raw_fd, std.sys.Interest.of(.Readable)) {
+            rt.conns.push(ClientConn {
+                fd: raw_fd,
+                state: .ReadingRequest,
+                accepted_ns: now_ns,
+                inbox: std.bytes.Bytes.with_capacity(1024),
+                outbox: std.bytes.Bytes.new(),
+            })
+        } else {
+            serve_close_fd(raw_fd)
+        }
+        continue
+    }
+}
+
+priv fn close_all_conns(mut rt: ServerRuntime, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    for c in rt.conns {
+        std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+        serve_close_fd(c.fd)
+    }
+    rt.conns.clear()
+}
+
+priv fn find_conn_idx(conns: Vec<ClientConn>, fd: i32) -> Option<u64> {
+    let i: u64 = 0
+    while i < conns.len() {
+        if conns[i].fd == fd {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn handle_client_event(
+    mut rt: ServerRuntime,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    writable: bool,
+    dead: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(idx) = find_conn_idx(rt.conns, fd) else { return }
+    if dead {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        serve_close_fd(fd)
+        remove_conn_at(mut rt.conns, idx)
+        return
+    }
+    let keep = true
+    if writable && !rt.conns[idx].outbox.is_empty() {
+        keep = flush_client_outbox(mut poll, mut rt.conns[idx])
+    } else if rt.conns[idx].state == .SseClient {
+        let f = std.os.from_raw(fd)
+        let probe = std.bytes.Bytes.with_capacity(64)
+        let rres = try std.sys.Net.recv_upto(f, mut probe, 64)
+        let _ = std.os.into_raw(move f)
+        match rres {
+            .Ok(n) => {
+                if n == 0 {
+                    keep = false
+                }
+            }
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    keep = false
+                }
+            }
+        }
+    } else if rt.conns[idx].state == .ReadingRequest {
+        let f = std.os.from_raw(fd)
+        let rres = try std.sys.Net.recv_upto(f, mut rt.conns[idx].inbox, 4096)
+        let _ = std.os.into_raw(move f)
+        match rres {
+            .Ok(n) => {
+                if n == 0 {
+                    keep = false
+                } else if rt.conns[idx].inbox.len() > MAX_HTTP_HEADER_BYTES {
+                    rt.conns[idx].outbox = build_plain_error("431 Request Header Fields Too Large", "Headers too large\n", .None, false)
+                    rt.conns[idx].state = .WritingResponse
+                    keep = flush_client_outbox(mut poll, mut rt.conns[idx])
+                } else if find_header_end(rt.conns[idx].inbox.view_of()) is .Some(end_pos) {
+                    let sse_n = count_sse_clients(rt.conns)
+                    let dec = handle_http_request(
+                        rt.conns[idx].inbox.view_of()[0..end_pos],
+                        rt.policy,
+                        rt.output,
+                        sse_n,
+                    )
+                    match move dec {
+                        .Respond(resp) => {
+                            rt.conns[idx].outbox = move resp
+                            rt.conns[idx].state = .WritingResponse
+                            keep = flush_client_outbox(mut poll, mut rt.conns[idx])
+                        }
+                        .UpgradeSse(hdr) => {
+                            rt.conns[idx].outbox = move hdr
+                            rt.conns[idx].state = .SseClient
+                            keep = flush_client_outbox(mut poll, mut rt.conns[idx])
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    keep = false
+                }
+            }
+        }
+    }
+    if !keep {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        serve_close_fd(fd)
+        remove_conn_at(mut rt.conns, idx)
+    }
+}
+
+priv fn reap_timed_out_readers(mut rt: ServerRuntime, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
+    let i: u64 = 0
+    while i < rt.conns.len() {
+        if rt.conns[i].state == .ReadingRequest && now_ns.saturating_sub(rt.conns[i].accepted_ns) >= HEADER_TIMEOUT_NS {
+            let fd = rt.conns[i].fd
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            serve_close_fd(fd)
+            remove_conn_at(mut rt.conns, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn serve_poll_once(
+    mut rt: ServerRuntime,
+    mut poll: std.sys.Poller,
+    mut ready: Vec<std.sys.PollEvent>,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    ready.clear()
+    let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ns))
+    if wait_res is .Err(err) {
+        match err.kind {
+            .Other(code) => if code == std.os.EINTR { return true },
+            _ => return false,
+        }
+    }
+    let now_ns = std.sys.Clock.now()
+    for i in 0..ready.len() {
+        let ev = ready[i]
+        if ev.token.raw == SERVE_LISTENER_TOKEN {
+            accept_pending_clients(mut rt, mut poll, now_ns)
+        } else if ev.token.raw > 0 {
+            let fd = (ev.token.raw - 1).to_i32()
+            handle_client_event(mut rt, mut poll, fd, ev.writable, ev.hangup || ev.error)
+        }
+    }
+    reap_timed_out_readers(mut rt, mut poll, now_ns)
+    true
+}
+
+priv fn build_in_memory(
+    root: str,
+    include_drafts: bool,
+    base_url: str,
+) -> (blood_simple.core.BuildOutput, blood_simple.core.SiteLayoutConfig) needs { std.sys.Fs } fails { AppError } {
+    let loaded = load_site_input(root)?
+    let out = blood_simple.core.build_site(loaded.input, blood_simple.core.BuildOptions {
+        include_drafts,
+        base_url_override: .Some(base_url.clone()),
+    }) catch {
+        e => fail app_err("", "$e")
+    }
+    (move out, loaded.layout)
+}
+
+priv fn run_serve(opts: ServeOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if !is_valid_bind_host(opts.host) {
+        std.sys.Stdio.eprintln("serve: invalid --host '${opts.host}'")
+        return 1
+    }
+    let addr = resolve_bind_addr(opts.host, opts.port) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("serve: failed to bind ${opts.host}:${opts.port}")
+            return 1
+        }
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => opts.port
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("serve: failed to set non-blocking mode on listener")
+        return 1
+    }
+    let listener_fd = std.os.into_raw(move listener)
+    defer serve_close_fd(listener_fd)
+
+    let effective_base = if opts.base_url is .Some(bu) {
+        bu.clone()
+    } else {
+        format_serve_base_url(opts.host, bound_port)
+    }
+    let extra_host: Option<str> = if opts.base_url is .Some(bu) {
+        let pu = try std.url.parse(bu)
+        if pu is .Ok(u) { .Some(u.host) } else { .None }
+    } else {
+        .None
+    }
+
+    let include_drafts = !opts.no_drafts
+    let init_res = build_in_memory(opts.root, include_drafts, effective_base) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+
+    let loopback = is_loopback_host(opts.host)
+    if !loopback {
+        std.sys.Stdio.eprintln("warning: binding to non-loopback host ${opts.host} exposes unpublished drafts and dev diagnostics beyond localhost")
+    }
+
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("serve: failed to open poller")
+            return 1
+        }
+    }
+    defer {
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+    if !serve_watch_token(mut poll, listener_fd, SERVE_LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Stdio.eprintln("serve: failed to register listener in poller")
+        return 1
+    }
+
+    let poll_ms = if opts.poll_ms == 0 { 250u64 } else { opts.poll_ms }
+    let poll_ns = poll_ms.saturating_mul(1000000u64)
+    let now_ns = std.sys.Clock.now()
+    let fp = compute_watch_fingerprint(opts.root, init_res.1)
+    let rt = ServerRuntime {
+        listener_fd,
+        policy: ServePolicy {
+            bind_host: opts.host.clone(),
+            port: bound_port,
+            is_loopback: loopback,
+            extra_allowed_host: move extra_host,
+            reload_enabled: !opts.no_reload,
+        },
+        output: init_res.0,
+        layout: init_res.1,
+        conns: [],
+        generation: 1,
+        last_fp: move fp,
+        pending_fp: .None,
+        next_poll_ns: now_ns.saturating_add(poll_ns),
+        poll_interval_ns: poll_ns,
+    }
+    defer close_all_conns(mut rt, mut poll)
+
+    let listen_url = format_serve_base_url(opts.host, bound_port)
+    std.sys.Stdio.write_out("Serving ${opts.root} at $listen_url (drafts: $include_drafts, live-reload: ${rt.policy.reload_enabled})\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    while true {
+        let cur_ns = std.sys.Clock.now()
+        let timeout_ns = if cur_ns >= rt.next_poll_ns { 0u64 } else { rt.next_poll_ns - cur_ns }
+        if !serve_poll_once(mut rt, mut poll, mut ready, timeout_ns) {
+            break
+        }
+        let after_ns = std.sys.Clock.now()
+        if after_ns >= rt.next_poll_ns {
+            rt.next_poll_ns = after_ns.saturating_add(rt.poll_interval_ns)
+            let cur_fp = compute_watch_fingerprint(opts.root, rt.layout)
+            if cur_fp != rt.last_fp {
+                if rt.pending_fp is .Some(prev_pending) {
+                    if prev_pending == cur_fp {
+                        // One quiet poll tick elapsed: rebuild
+                        rt.last_fp = cur_fp
+                        rt.pending_fp = .None
+                        let rebuilt = try build_in_memory(opts.root, include_drafts, effective_base)
+                        match move rebuilt {
+                            .Ok(res) => {
+                                rt.output = res.0
+                                rt.layout = res.1
+                                rt.generation += 1
+                                std.sys.Stdio.eprintln("Rebuilt (generation ${rt.generation})")
+                                if rt.policy.reload_enabled {
+                                    broadcast_sse(mut rt, mut poll, format_sse_reload_event(rt.generation))
+                                }
+                            }
+                            .Err(err) => {
+                                let msg = "$err"
+                                std.sys.Stdio.eprintln("Rebuild failed: $msg")
+                                if rt.policy.reload_enabled {
+                                    broadcast_sse(mut rt, mut poll, format_sse_error_event(msg))
+                                }
+                            }
+                        }
+                    } else {
+                        rt.pending_fp = .Some(move cur_fp)
+                    }
+                } else {
+                    rt.pending_fp = .Some(move cur_fp)
+                }
+            } else {
+                rt.pending_fp = .None
+            }
+        }
+    }
+    0
+}

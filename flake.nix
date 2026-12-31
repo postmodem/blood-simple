@@ -143,6 +143,20 @@
             blood test pkg/core --engine vm
             blood test
             "${bloodSimplePkg}/bin/blood-simple" --version | grep -F "0.1.0"
+            smoke_dir="$TMPDIR/smoke-site"
+            "${bloodSimplePkg}/bin/blood-simple" init "$smoke_dir"
+            "${bloodSimplePkg}/bin/blood-simple" new "Second Post" --root "$smoke_dir" --tags "blood,nix" --series "Intro"
+            "${bloodSimplePkg}/bin/blood-simple" build --root "$smoke_dir" --output "$TMPDIR/out1"
+            "${bloodSimplePkg}/bin/blood-simple" build --root "$smoke_dir" --output "$TMPDIR/out2"
+            test -f "$TMPDIR/out1/index.html"
+            test -f "$TMPDIR/out1/atom.xml"
+            test -f "$TMPDIR/out1/rss.xml"
+            test -f "$TMPDIR/out1/sitemap.xml"
+            test -f "$TMPDIR/out1/tokens.css"
+            test -f "$TMPDIR/out1/style.css"
+            ! grep -ri '<script' "$TMPDIR/out1" --include='*.html'
+            ! grep -ri 'style=' "$TMPDIR/out1" --include='*.html'
+            diff -r "$TMPDIR/out1" "$TMPDIR/out2"
           '';
 
           installPhase = ''

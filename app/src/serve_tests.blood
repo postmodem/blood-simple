@@ -1,0 +1,182 @@
+namespace blood_simple
+
+priv fn make_test_output() -> blood_simple.core.BuildOutput fails { blood_simple.core.Error } {
+    let input = blood_simple.core.SiteInput {
+        config_toml: "title = \"Dev\"\nbase_url = \"http://127.0.0.1:8080\"\n",
+        posts: [
+            blood_simple.core.SourceFile {
+                path: "2026-01-15-hello.md",
+                bytes: std.bytes.of_str("+++\ntitle = \"Hello\"\n+++\nBody with `</body>` literal.\n"),
+            },
+        ],
+        pages: [],
+        templates: [],
+        static_files: [
+            blood_simple.core.SourceFile {
+                path: "tokens.css",
+                bytes: std.bytes.of_str(":root { --bg: #000; }\n"),
+            },
+        ],
+    }
+    blood_simple.core.build_site(input, blood_simple.core.BuildOptions { include_drafts: true, base_url_override: .None })?
+}
+
+priv fn default_serve_policy(reload_enabled: bool) -> ServePolicy {
+    ServePolicy {
+        bind_host: "127.0.0.1",
+        port: 8080,
+        is_loopback: true,
+        extra_allowed_host: .None,
+        reload_enabled,
+    }
+}
+
+priv fn decision_text(dec: HttpDecision) -> str {
+    match dec {
+        .Respond(b) => std.text.from_utf8_lossy(b.view_of()),
+        .UpgradeSse(b) => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+test "serve protocol handles clean urls HEAD 404 MIME and live-reload last-body injection" {
+    let out = make_test_output()?
+    let pol = default_serve_policy(true)
+
+    // GET / -> index.html with injected reload script before last </body>
+    let r_home = decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0))
+    assert r_home.starts_with("HTTP/1.1 200 OK\r\n")
+    assert r_home.contains("Content-Type: text/html; charset=utf-8\r\n")
+    assert r_home.contains("X-Content-Type-Options: nosniff\r\n")
+    assert r_home.contains("EventSource('/__livereload')")
+    assert r_home.contains("textContent=")
+    assert !r_home.contains("innerHTML")
+
+    // Last </body> match: post contains escaped &lt;/body&gt; and real </body>
+    let r_post = decision_text(handle_http_request("GET /posts/hello HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", pol, out, 0))
+    assert r_post.starts_with("HTTP/1.1 200 OK\r\n")
+    assert r_post.contains("</script></body>")
+
+    // --no-reload omits script
+    let r_noreload = decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", default_serve_policy(false), out, 0))
+    assert !r_noreload.contains("<script")
+
+    // HEAD returns headers with non-zero Content-Length and empty body
+    let r_head = decision_text(handle_http_request("HEAD /tokens.css HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0))
+    assert r_head.starts_with("HTTP/1.1 200 OK\r\n")
+    assert r_head.contains("Content-Type: text/css; charset=utf-8\r\n")
+    assert r_head.ends_with("\r\n\r\n")
+
+    // 404 serves 404.html
+    let r_404 = decision_text(handle_http_request("GET /nope HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0))
+    assert r_404.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert r_404.contains("Not Found")
+}
+
+test "serve security blocks DNS rebinding cross-origin SSE traversal 405 and smuggling" {
+    let out = make_test_output()?
+    let pol = default_serve_policy(true)
+
+    // DNS rebinding Host -> 403
+    let rebind = decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: evil.attacker.com:8080\r\n\r\n", pol, out, 0))
+    assert rebind.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+    // Missing or duplicate Host -> 400
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    // Cross-origin SSE -> 403; same-origin SSE -> 200 UpgradeSse
+    let bad_sse = decision_text(handle_http_request("GET /__livereload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://evil.com\r\n\r\n", pol, out, 0))
+    assert bad_sse.starts_with("HTTP/1.1 403 Forbidden\r\n")
+    let ok_sse = handle_http_request("GET /__livereload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\n\r\n", pol, out, 0)
+    assert ok_sse is .UpgradeSse(_)
+
+    // Percent-encoded traversal & control chars -> 400
+    assert decision_text(handle_http_request("GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert decision_text(handle_http_request("GET /%2f/etc HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert decision_text(handle_http_request("GET /%5csecret HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert decision_text(handle_http_request("GET /%00 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    // POST -> 405, Transfer-Encoding -> 400, non-zero Content-Length -> 413
+    assert decision_text(handle_http_request("POST / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert decision_text(handle_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 5\r\n\r\n", pol, out, 0)).starts_with("HTTP/1.1 413 Content Too Large\r\n")
+
+    // Multi-line SSE error payload is single-line JSON
+    let ev = format_sse_error_event("line1\nline2\r\nevent: reload")
+    assert ev.starts_with("event: error\ndata: {")
+    assert ev.ends_with("}\n\n")
+    assert !ev.contains("\nevent: reload")
+    assert format_serve_base_url("::1", 8080) == "http://[::1]:8080"
+}
+
+test "single-threaded loopback serve handles live HTTP GET over ephemeral port" {
+    provide { std.sys.Host } {
+        let out = make_test_output()?
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch {
+            err => {
+                std.sys.Net.close_quiet(move listener)
+                fail err
+            }
+        }
+        std.sys.Net.set_nonblocking(listener, true) catch {
+            err => {
+                std.sys.Net.close_quiet(move listener)
+                fail err
+            }
+        }
+        let listener_fd = std.os.into_raw(move listener)
+        defer serve_close_fd(listener_fd)
+
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        assert serve_watch_token(mut poll, listener_fd, SERVE_LISTENER_TOKEN, std.sys.Interest.of(.Readable))
+
+        let rt = ServerRuntime {
+            listener_fd,
+            policy: ServePolicy {
+                bind_host: "127.0.0.1",
+                port,
+                is_loopback: true,
+                extra_allowed_host: .None,
+                reload_enabled: true,
+            },
+            output: move out,
+            layout: blood_simple.core.SiteLayoutConfig { posts_dir: "content/posts", pages_dir: "content", output_dir: "dist" },
+            conns: [],
+            generation: 1,
+            last_fp: "",
+            pending_fp: .None,
+            next_poll_ns: 0,
+            poll_interval_ns: 250000000,
+        }
+        defer close_all_conns(mut rt, mut poll)
+
+        let client = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+
+        let req = std.bytes.Bytes.new()
+        req.push_str("GET /posts/hello/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+        let _ = std.sys.Net.send_from(client, req, 0)?
+
+        let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        let resp = std.bytes.Bytes.new()
+        let step: u64 = 0
+        while step < 20 {
+            let _ = serve_poll_once(mut rt, mut poll, mut ready, 10000000)
+            let got = try std.sys.Net.recv_upto(client, mut resp, 4096)
+            if got is .Ok(n) {
+                if n == 0 && !resp.is_empty() {
+                    break
+                }
+            }
+            step += 1
+        }
+        let resp_str = std.text.from_utf8_lossy(resp.view_of())
+        assert resp_str.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp_str.contains("Hello")
+        assert resp_str.contains("EventSource('/__livereload')")
+    }
+}

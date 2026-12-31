@@ -23,6 +23,23 @@ pub enum Cli {
         @cli.Command(long: "clean", negatable: true, default: "true", help: "Clean output directory before writing")
         clean: bool,
     },
+    @cli.Command(help: "Serve the site locally with SSE live reload")
+    Serve {
+        @cli.Command(long: "root", default: ".", help: "Site root directory")
+        root: str,
+        @cli.Command(long: "host", default: "127.0.0.1", help: "Bind host")
+        host: str,
+        @cli.Command(long: "port", default: "8080", help: "Bind port")
+        port: u16,
+        @cli.Command(long: "poll-ms", default: "250", help: "Watch poll interval in milliseconds")
+        poll_ms: u64,
+        @cli.Command(long: "base-url", help: "Override derived dev base_url")
+        base_url: Option<str>,
+        @cli.Command(long: "no-drafts", help: "Exclude draft posts and pages")
+        no_drafts: bool,
+        @cli.Command(long: "no-reload", help: "Disable SSE live-reload script injection")
+        no_reload: bool,
+    },
     @cli.Command(help: "Create a new post or standalone page")
     New {
         @cli.Command(positional: true, help: "Title of the new post or page")
@@ -94,7 +111,7 @@ priv fn run_build(args: BuildCliArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, s
     0
 }
 
-priv fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+priv fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     match cmd {
         .Init { dir, force } => run_init(dir, force),
         .Build { root, output, drafts, base_url, clean } => run_build(BuildCliArgs {
@@ -103,6 +120,15 @@ priv fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio
             drafts,
             base_url: base_url.clone(),
             clean,
+        }),
+        .Serve { root, host, port, poll_ms, base_url, no_drafts, no_reload } => run_serve(ServeOptions {
+            root: root.clone(),
+            host: host.clone(),
+            port,
+            poll_ms,
+            base_url: base_url.clone(),
+            no_drafts,
+            no_reload,
         }),
         .New { title, root, page, slug, draft, series, tags } => run_new(NewOptions {
             root: root.clone(),
