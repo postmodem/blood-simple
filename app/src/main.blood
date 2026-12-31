@@ -3,52 +3,116 @@ namespace blood_simple
 @derive(cli.Command)
 @cli.Command(name: "blood-simple", about: "Zero-bloat, fast, dead-simple static publishing in Blood", version: "0.1.0")
 pub enum Cli {
+    @cli.Command(help: "Scaffold a new blood-simple site")
+    Init {
+        @cli.Command(positional: true, default: ".", help: "Target directory")
+        dir: str,
+        @cli.Command(long: "force", help: "Overwrite starter files in a non-empty directory")
+        force: bool,
+    },
     @cli.Command(help: "Build the static site")
     Build {
         @cli.Command(long: "root", default: ".", help: "Site root directory")
         root: str,
+        @cli.Command(long: "output", help: "Output directory (defaults to site.toml output_dir)")
+        output: Option<str>,
         @cli.Command(long: "drafts", help: "Include draft posts and pages")
         drafts: bool,
+        @cli.Command(long: "base-url", help: "Override site.toml base_url")
+        base_url: Option<str>,
+        @cli.Command(long: "clean", negatable: true, default: "true", help: "Clean output directory before writing")
+        clean: bool,
+    },
+    @cli.Command(help: "Create a new post or standalone page")
+    New {
+        @cli.Command(positional: true, help: "Title of the new post or page")
+        title: str,
+        @cli.Command(long: "root", default: ".", help: "Site root directory")
+        root: str,
+        @cli.Command(long: "page", help: "Create a standalone page instead of a post")
+        page: bool,
+        @cli.Command(long: "slug", help: "Explicit URL slug")
+        slug: Option<str>,
+        @cli.Command(long: "draft", help: "Mark as draft = true")
+        draft: bool,
+        @cli.Command(long: "series", help: "Assign post to a series")
+        series: Option<str>,
+        @cli.Command(long: "tags", help: "Comma-separated tag list")
+        tags: Option<str>,
     },
 }
 
-priv fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    match cmd {
-        .Build { root, drafts } => {
-            let cfg_path = std.path.join(root, "site.toml")
-            let raw = std.sys.Fs.read_text(cfg_path) catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("$cfg_path: failed to read site.toml")
-                    return 1
-                }
-                std.Malformed { .. } => {
-                    std.sys.Stdio.eprintln("$cfg_path: invalid UTF-8")
-                    return 1
-                }
-            }
-            let input = blood_simple.core.SiteInput {
-                config_toml: raw,
-                posts: [],
-                pages: [],
-                templates: [],
-                static_files: [],
-            }
-            let opts = blood_simple.core.BuildOptions {
-                include_drafts: drafts,
-                base_url_override: .None,
-            }
-            let out = blood_simple.core.build_site(input, opts) catch {
-                e => {
-                    std.sys.Stdio.eprintln("$e")
-                    return 1
-                }
-            }
-            let line = "blood-simple ${blood_simple.core.VERSION}: built ${out.post_count} posts, ${out.page_count} pages, ${out.tag_count} tags, ${out.series_count} series (${out.files.len()} files)\n"
-            std.sys.Stdio.write_out(line) catch {
-                std.sys.IoError { .. } => return 1,
-            }
-            0
+priv struct BuildCliArgs {
+    root: str,
+    output: Option<str>,
+    drafts: bool,
+    base_url: Option<str>,
+    clean: bool,
+}
+
+priv fn run_build(args: BuildCliArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let loaded = load_site_input(args.root) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
         }
+    }
+    let build_opts = blood_simple.core.BuildOptions {
+        include_drafts: args.drafts,
+        base_url_override: args.base_url.clone(),
+    }
+    // Build completely in memory before cleaning or touching output_dir
+    let out = blood_simple.core.build_site(loaded.input, build_opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let out_from_cli = args.output.is_some()
+    let out_dir = if args.output is .Some(o) {
+        o.clone()
+    } else {
+        std.path.join(args.root, loaded.layout.output_dir)
+    }
+    let file_count = out.files.len()
+    let post_count = out.post_count
+    let page_count = out.page_count
+    let tag_count = out.tag_count
+    let series_count = out.series_count
+    write_build_output(args.root, loaded.layout, out_dir, out_from_cli, args.clean, out) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let elapsed_ms = timer.elapsed_ms()
+    let summary = "Built $post_count posts, $page_count pages, $tag_count tags, $series_count series ($file_count files) into $out_dir in ${elapsed_ms} ms\n"
+    std.sys.Stdio.write_out(summary) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    match cmd {
+        .Init { dir, force } => run_init(dir, force),
+        .Build { root, output, drafts, base_url, clean } => run_build(BuildCliArgs {
+            root: root.clone(),
+            output: output.clone(),
+            drafts,
+            base_url: base_url.clone(),
+            clean,
+        }),
+        .New { title, root, page, slug, draft, series, tags } => run_new(NewOptions {
+            root: root.clone(),
+            title: title.clone(),
+            is_page: page,
+            slug: slug.clone(),
+            draft,
+            series: series.clone(),
+            tags: tags.clone(),
+        }),
     }
 }
 

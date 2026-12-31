@@ -1,23 +1,116 @@
 namespace blood_simple
 
-test "parses build subcommand" {
-    let parsed = cli.parse<Cli>(["build", "--root", "site", "--drafts"])?
-    match parsed {
-        .Build { root, drafts } => {
+test "parses init build and new cli commands including negatable clean" {
+    let b1 = cli.parse<Cli>(["build", "--root", "site", "--drafts", "--no-clean", "--base-url", "https://example.com"])?
+    match b1 {
+        .Build { root, drafts, clean, base_url, .. } => {
             assert root == "site"
             assert drafts
+            assert !clean
+            assert base_url == .Some("https://example.com")
         }
+        _ => assert false,
+    }
+
+    let n1 = cli.parse<Cli>(["new", "Hello World", "--draft", "--tags", "blood,nix", "--series", "Intro"])?
+    match n1 {
+        .New { title, draft, tags, series, page, .. } => {
+            assert title == "Hello World"
+            assert draft
+            assert !page
+            assert tags == .Some("blood,nix")
+            assert series == .Some("Intro")
+        }
+        _ => assert false,
+    }
+
+    let bad = try cli.parse<Cli>(["unknown-cmd"])
+    assert bad.is_err()
+}
+
+test "init new and build end-to-end against MemFs Clock.Test and Stdio.Capture" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        // Advance clock to 2026-01-15T00:00:00Z (20468 days * 86400s)
+        std.sys.Clock.Test.advance(std.time.seconds(20468 * 86400))
+
+        let init_code = run_cli(Cli.Init { dir: "site", force: false })
+        assert init_code == 0
+        assert std.sys.Fs.exists("site/site.toml")?
+        assert std.sys.Fs.exists("site/content/posts/2026-01-15-hello-world.md")?
+        assert std.sys.Fs.exists("site/static/tokens.css")?
+        assert std.sys.Fs.exists("site/static/style.css")?
+
+        // Non-empty init refused without --force; --force keeps unrelated files
+        write_file_truncate("site/notes.txt", "keep me")?
+        assert run_cli(Cli.Init { dir: "site", force: false }) == 1
+        assert run_cli(Cli.Init { dir: "site", force: true }) == 0
+        assert std.sys.Fs.read_text("site/notes.txt")? == "keep me"
+
+        // new with TOML special chars & traversal refusal
+        let new_code = run_cli(Cli.New {
+            title: "Quotes \"and\" \\ slashes",
+            root: "site",
+            page: false,
+            slug: .Some("safe-post"),
+            draft: false,
+            series: .Some("My \"Series\""),
+            tags: .Some("Blood, Nix"),
+        })
+        assert new_code == 0
+        let created = std.sys.Fs.read_text("site/content/posts/2026-01-15-safe-post.md")?
+        assert created.contains("title = \"Quotes \\\"and\\\" \\\\ slashes\"")
+        assert created.contains("series = \"My \\\"Series\\\"\"")
+
+        // Refuse duplicate file and traversal slug
+        assert run_cli(Cli.New { title: "Dup", root: "site", page: false, slug: .Some("safe-post"), draft: false, series: .None, tags: .None }) == 1
+        assert run_cli(Cli.New { title: "Bad", root: "site", page: false, slug: .Some("../escape"), draft: false, series: .None, tags: .None }) == 1
+
+        // Full build into dist/
+        let build_code = run_cli(Cli.Build {
+            root: "site",
+            output: .None,
+            drafts: false,
+            base_url: .None,
+            clean: true,
+        })
+        assert build_code == 0
+        let index_html = std.sys.Fs.read_text("site/dist/index.html")?
+        assert index_html.contains("Hello World")
+        assert index_html.contains("safe-post")
+        assert !index_html.contains("<script")
+        assert !index_html.contains("style=")
+        assert std.sys.Fs.exists("site/dist/atom.xml")?
+        assert std.sys.Fs.exists("site/dist/rss.xml")?
+        assert std.sys.Fs.exists("site/dist/sitemap.xml")?
+        assert std.sys.Fs.exists("site/dist/tokens.css")?
     }
 }
 
-test "build command runs against MemFs" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-        let fd = std.sys.Fs.open("site.toml", std.sys.OpenHow.Truncate)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, "title = \"demo\"\nbase_url = \"https://example.com\"\n")?
-        let code = run_cli(Cli.Build { root: ".", drafts: false })
-        assert code == 0
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("blood-simple 0.1.0")
+test "build-before-clean preserves existing dist on error and safe-clean refuses dangerous targets" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(20468 * 86400))
+        assert run_cli(Cli.Init { dir: "site", force: false }) == 0
+        assert run_cli(Cli.Build { root: "site", output: .None, drafts: false, base_url: .None, clean: true }) == 0
+        assert std.sys.Fs.exists("site/dist/index.html")?
+
+        // Corrupt a post -> build fails, existing dist/index.html is preserved
+        write_file_truncate("site/content/posts/broken.md", "+++\ntitle = \n+++\n")?
+        assert run_cli(Cli.Build { root: "site", output: .None, drafts: false, base_url: .None, clean: true }) == 1
+        assert std.sys.Fs.exists("site/dist/index.html")?
+
+        // Fix post, test safe-clean refusals
+        std.sys.Fs.remove("site/content/posts/broken.md")?
+        assert run_cli(Cli.Build { root: "site", output: .Some("site"), drafts: false, base_url: .None, clean: true }) == 1
+        assert run_cli(Cli.Build { root: "site", output: .Some("site/content"), drafts: false, base_url: .None, clean: true }) == 1
+
+        // Non-empty external dir without marker is refused
+        write_file_truncate("other/precious.txt", "do not delete")?
+        assert run_cli(Cli.Build { root: "site", output: .Some("other"), drafts: false, base_url: .None, clean: true }) == 1
+        assert std.sys.Fs.exists("other/precious.txt")?
+
+        // Empty/new external dir gets marker and subsequent clean rebuild succeeds
+        assert run_cli(Cli.Build { root: "site", output: .Some("ext-out"), drafts: false, base_url: .None, clean: true }) == 0
+        assert std.sys.Fs.exists("ext-out/.blood-simple-output")?
+        assert run_cli(Cli.Build { root: "site", output: .Some("ext-out"), drafts: false, base_url: .None, clean: true }) == 0
     }
 }

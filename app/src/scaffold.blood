@@ -1,0 +1,178 @@
+namespace blood_simple
+
+priv fn today_utc_ymd() -> str needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    std.time.format_date(dt.date)
+}
+
+priv fn run_init(dir: str, force: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("$dir: failed to inspect target directory")
+            return 1
+        }
+    }
+    if exists {
+        let st = std.sys.Fs.stat(dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("$dir: failed to stat target directory")
+                return 1
+            }
+        }
+        if st.kind != .Dir {
+            std.sys.Stdio.eprintln("$dir: target exists and is not a directory")
+            return 1
+        }
+        if !force {
+            let entries = std.sys.Fs.list(dir) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("$dir: failed to list target directory")
+                    return 1
+                }
+            }
+            if !entries.is_empty() {
+                std.sys.Stdio.eprintln("$dir: directory is not empty (pass --force to overwrite starter files)")
+                return 1
+            }
+        }
+    } else {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("$dir: failed to create directory")
+                return 1
+            }
+        }
+    }
+
+    let date_ymd = today_utc_ymd()
+    let post_rel = "content/posts/${date_ymd}-hello-world.md"
+    let files: Vec<(str, str)> = [
+        ("site.toml", blood_simple.core.starter_site_toml()),
+        (post_rel.clone(), blood_simple.core.starter_hello_post_md(date_ymd)),
+        ("content/about.md", blood_simple.core.starter_about_md()),
+        ("static/tokens.css", blood_simple.core.starter_tokens_css()),
+        ("static/style.css", blood_simple.core.starter_style_css()),
+        ("templates/partials/head.html", blood_simple.core.starter_head_html()),
+    ]
+    for f in files {
+        let dest = std.path.join(dir, f.0)
+        write_file_truncate(dest, f.1) catch {
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                return 1
+            }
+        }
+    }
+    std.sys.Stdio.write_out("Initialized blood-simple site in $dir (starter post: $post_rel)\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv struct NewOptions {
+    root: str,
+    title: str,
+    is_page: bool,
+    slug: Option<str>,
+    draft: bool,
+    series: Option<str>,
+    tags: Option<str>,
+}
+
+priv fn run_new(opts: NewOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if opts.title.trim().is_empty() {
+        std.sys.Stdio.eprintln("new: title must not be empty")
+        return 1
+    }
+    let cfg_path = std.path.join(opts.root, "site.toml")
+    let raw_cfg = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("$cfg_path: failed to read site.toml")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("$cfg_path: site.toml is not valid UTF-8")
+            return 1
+        }
+    }
+    let layout = blood_simple.core.read_layout_config(raw_cfg) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let slug = if opts.slug is .Some(s) {
+        s.clone()
+    } else {
+        blood_simple.core.slugify(opts.title)
+    }
+    if !blood_simple.core.is_valid_slug(slug) {
+        std.sys.Stdio.eprintln("new: invalid or empty slug '$slug'")
+        return 1
+    }
+
+    let date_ymd = today_utc_ymd()
+    let target_dir = if opts.is_page {
+        std.path.join(opts.root, layout.pages_dir)
+    } else {
+        std.path.join(opts.root, layout.posts_dir)
+    }
+    let file_name = if opts.is_page { "$slug.md" } else { "${date_ymd}-${slug}.md" }
+    let target_path = std.path.join(target_dir, file_name)
+
+    let st_res = try std.sys.Fs.stat(target_path)
+    if st_res.is_ok() {
+        std.sys.Stdio.eprintln("$target_path: file already exists")
+        return 1
+    }
+
+    let fm = std.bytes.Bytes.new()
+    fm.push_str("+++\n")
+    fm.push_str("title = ")
+    fm.push_str(blood_simple.core.escape_toml_string(opts.title))
+    fm.push_byte(10)
+    if !opts.is_page {
+        fm.push_str("date = ")
+        fm.push_str(date_ymd)
+        fm.push_byte(10)
+    }
+    if opts.draft {
+        fm.push_str("draft = true\n")
+    }
+    if opts.series is .Some(ser) {
+        if !ser.trim().is_empty() && !opts.is_page {
+            fm.push_str("series = ")
+            fm.push_str(blood_simple.core.escape_toml_string(ser))
+            fm.push_byte(10)
+        }
+    }
+    if opts.tags is .Some(csv) {
+        if !opts.is_page {
+            let parts = csv.split(",")
+            let clean_tags: Vec<str> = []
+            for p in parts {
+                let tp = p.trim()
+                if !tp.is_empty() {
+                    clean_tags.push(blood_simple.core.escape_toml_string(tp))
+                }
+            }
+            if !clean_tags.is_empty() {
+                fm.push_str("tags = [")
+                fm.push_str(std.text.join(clean_tags, ", "))
+                fm.push_str("]\n")
+            }
+        }
+    }
+    fm.push_str("+++\n\n")
+
+    write_file_truncate(target_path, fm.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("Created $target_path\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

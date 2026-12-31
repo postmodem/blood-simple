@@ -1,0 +1,404 @@
+namespace blood_simple
+
+priv const MAX_WALK_DEPTH: u32 = 32
+priv const MAX_WALK_FILES: u64 = 10000
+priv const OUTPUT_MARKER: str = ".blood-simple-output"
+
+priv struct AppError {
+    path: str,
+    message: str,
+}
+
+impl std.Show for AppError {
+    pub fn show(e: AppError, mut s: str) {
+        if !e.path.is_empty() {
+            s.push(e.path)
+            s.push(": ")
+        }
+        s.push(e.message)
+    }
+}
+
+priv fn app_err(path: str, msg: str) -> AppError {
+    AppError { path: path.clone(), message: msg.clone() }
+}
+
+priv fn write_file_truncate(path: str, data: [u8]) needs { std.sys.Fs } fails { AppError } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail app_err(parent, "failed to create parent directory")
+            }
+        }
+    }
+    let st_res = try std.sys.Fs.stat(path)
+    if st_res is .Ok(st) {
+        if st.kind == .Symlink {
+            fail app_err(path, "refusing to write through symlink")
+        }
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate) catch {
+        std.sys.IoError { .. } => fail app_err(path, "failed to open file for writing")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data) catch {
+        std.sys.IoError { .. } => fail app_err(path, "failed to write file")
+    }
+}
+
+priv fn check_no_symlink(path: str) needs { std.sys.Fs } fails { AppError } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => fail app_err(path, "failed to stat path")
+    }
+    if st.kind == .Symlink {
+        fail app_err(path, "symlinks are not allowed")
+    }
+}
+
+priv fn strip_dir_prefix(full_path: str, base_dir: str) -> str {
+    let norm_base = std.path.normalize(base_dir)
+    let norm_full = std.path.normalize(full_path)
+    let prefix = if norm_base.ends_with("/") { norm_base.clone() } else { "$norm_base/" }
+    if norm_full.starts_with(prefix) {
+        let fb: [u8] = norm_full
+        std.text.from_utf8_lossy(fb[prefix.len()..fb.len()])
+    } else {
+        norm_full
+    }
+}
+
+priv fn has_ignored_component(rel: str, skip_underscore: bool) -> bool {
+    let parts = rel.split("/")
+    for p in parts {
+        if p.is_empty() {
+            continue
+        }
+        let pb: [u8] = p
+        if pb[0] == 46 {
+            return true
+        }
+        if skip_underscore && pb[0] == 95 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_dir_files(
+    dir_path: str,
+    md_only: bool,
+    skip_underscore: bool,
+    mut total_files: u64,
+) -> Vec<blood_simple.core.SourceFile> needs { std.sys.Fs } fails { AppError } {
+    let out: Vec<blood_simple.core.SourceFile> = []
+    let exists = std.sys.Fs.exists(dir_path) catch {
+        std.sys.IoError { .. } => fail app_err(dir_path, "failed to check directory")
+    }
+    if !exists {
+        return out
+    }
+    let dir_st = std.sys.Fs.stat(dir_path) catch {
+        std.sys.IoError { .. } => fail app_err(dir_path, "failed to stat directory")
+    }
+    if dir_st.kind == .Symlink {
+        fail app_err(dir_path, "symlinks are not allowed")
+    }
+    if dir_st.kind != .Dir {
+        fail app_err(dir_path, "expected directory")
+    }
+    let entries = std.fs_ops.walk_dir(dir_path) catch {
+        std.sys.IoError { .. } => fail app_err(dir_path, "failed to walk directory")
+    }
+    for e in entries {
+        if e.depth > MAX_WALK_DEPTH {
+            fail app_err(e.path, "directory depth exceeds limit (32)")
+        }
+        let rel = strip_dir_prefix(e.path, dir_path)
+        if has_ignored_component(rel, skip_underscore) {
+            continue
+        }
+        let st = std.sys.Fs.stat(e.path) catch {
+            std.sys.IoError { .. } => fail app_err(e.path, "failed to stat entry")
+        }
+        if st.kind == .Symlink {
+            fail app_err(e.path, "symlinks are not allowed")
+        }
+        if e.is_dir || st.kind != .File {
+            continue
+        }
+        if md_only && !rel.ends_with(".md") {
+            continue
+        }
+        total_files += 1
+        if total_files > MAX_WALK_FILES {
+            fail app_err(dir_path, "site file count exceeds limit (10,000)")
+        }
+        let bytes = std.sys.Fs.read(e.path) catch {
+            std.sys.IoError { .. } => fail app_err(e.path, "failed to read file")
+        }
+        out.push(blood_simple.core.SourceFile { path: rel, bytes: move bytes })
+    }
+    out
+}
+
+priv fn collect_direct_pages(
+    pages_dir: str,
+    mut total_files: u64,
+) -> Vec<blood_simple.core.SourceFile> needs { std.sys.Fs } fails { AppError } {
+    let out: Vec<blood_simple.core.SourceFile> = []
+    let exists = std.sys.Fs.exists(pages_dir) catch {
+        std.sys.IoError { .. } => fail app_err(pages_dir, "failed to check pages_dir")
+    }
+    if !exists {
+        return out
+    }
+    check_no_symlink(pages_dir)?
+    let entries = std.sys.Fs.list(pages_dir) catch {
+        std.sys.IoError { .. } => fail app_err(pages_dir, "failed to list pages_dir")
+    }
+    for e in entries {
+        if e.name.starts_with(".") || e.name.starts_with("_") {
+            continue
+        }
+        let full = std.path.join(pages_dir, e.name)
+        let st = std.sys.Fs.stat(full) catch {
+            std.sys.IoError { .. } => fail app_err(full, "failed to stat page entry")
+        }
+        if st.kind == .Symlink {
+            if e.name.ends_with(".md") {
+                fail app_err(full, "symlinks are not allowed")
+            }
+            continue
+        }
+        if st.kind != .File || !e.name.ends_with(".md") {
+            continue
+        }
+        total_files += 1
+        if total_files > MAX_WALK_FILES {
+            fail app_err(pages_dir, "site file count exceeds limit (10,000)")
+        }
+        let bytes = std.sys.Fs.read(full) catch {
+            std.sys.IoError { .. } => fail app_err(full, "failed to read page file")
+        }
+        out.push(blood_simple.core.SourceFile { path: e.name.clone(), bytes: move bytes })
+    }
+    out
+}
+
+priv struct LoadedSite {
+    input: blood_simple.core.SiteInput,
+    layout: blood_simple.core.SiteLayoutConfig,
+}
+
+priv fn load_site_input(root: str) -> LoadedSite needs { std.sys.Fs } fails { AppError } {
+    let cfg_path = std.path.join(root, "site.toml")
+    let cfg_exists = std.sys.Fs.exists(cfg_path) catch {
+        std.sys.IoError { .. } => fail app_err(cfg_path, "failed to check site.toml")
+    }
+    if !cfg_exists {
+        fail app_err(cfg_path, "site.toml not found")
+    }
+    check_no_symlink(cfg_path)?
+    let config_toml = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => fail app_err(cfg_path, "failed to read site.toml")
+        std.Malformed { .. } => fail app_err(cfg_path, "site.toml is not valid UTF-8")
+    }
+    let layout = blood_simple.core.read_layout_config(config_toml) catch {
+        e => fail app_err("", "$e")
+    }
+    let total_files: u64 = 1
+    let posts_path = std.path.join(root, layout.posts_dir)
+    let pages_path = std.path.join(root, layout.pages_dir)
+    let templates_path = std.path.join(root, "templates")
+    let static_path = std.path.join(root, "static")
+
+    let posts = collect_dir_files(posts_path, true, true, mut total_files)?
+    let pages = collect_direct_pages(pages_path, mut total_files)?
+    let templates = collect_dir_files(templates_path, false, false, mut total_files)?
+    let static_files = collect_dir_files(static_path, false, false, mut total_files)?
+
+    LoadedSite {
+        input: blood_simple.core.SiteInput {
+            config_toml,
+            posts: move posts,
+            pages: move pages,
+            templates: move templates,
+            static_files: move static_files,
+        },
+        layout,
+    }
+}
+
+priv fn norm_abs(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let resolved = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => fail app_err(path, "failed to resolve path")
+    }
+    let n = std.path.normalize(resolved)
+    let b: [u8] = n
+    let end = b.len()
+    while end > 1 && b[end - 1] == 47 {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(b[0..end])
+}
+
+priv fn is_component_ancestor_or_eq(ancestor: str, target: str) -> bool {
+    if ancestor == target {
+        return true
+    }
+    if ancestor == "/" {
+        return target.starts_with("/")
+    }
+    let ab: [u8] = ancestor
+    let tb: [u8] = target
+    if tb.len() <= ab.len() {
+        return false
+    }
+    if tb[ab.len()] != 47 {
+        return false
+    }
+    let i: u64 = 0
+    while i < ab.len() {
+        if ab[i] != tb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn check_no_symlink_in_rel_components(root: str, rel: str) needs { std.sys.Fs } fails { AppError } {
+    let parts = rel.split("/")
+    let cur = root.clone()
+    for p in parts {
+        if p.is_empty() || p == "." {
+            continue
+        }
+        cur = std.path.join(cur, p)
+        let st_res = try std.sys.Fs.stat(cur)
+        if st_res is .Ok(st) {
+            if st.kind == .Symlink {
+                fail app_err(cur, "refusing to clean output path containing symlink component")
+            }
+        }
+    }
+}
+
+priv fn validate_safe_clean(
+    root: str,
+    layout: blood_simple.core.SiteLayoutConfig,
+    out_dir: str,
+    out_from_cli: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    if !out_from_cli {
+        check_no_symlink_in_rel_components(root, layout.output_dir)?
+    }
+    let exists_raw = try std.sys.Fs.stat(out_dir)
+    let target_exists = false
+    if exists_raw is .Ok(st) {
+        if st.kind == .Symlink {
+            fail app_err(out_dir, "refusing to clean symlink output directory")
+        }
+        if st.kind != .Dir {
+            fail app_err(out_dir, "refusing to clean non-directory output path")
+        }
+        target_exists = true
+    }
+
+    let abs_root = norm_abs(root)?
+    let abs_out = norm_abs(out_dir)?
+
+    if abs_out == "/" {
+        fail app_err(out_dir, "refusing to clean filesystem root")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let abs_home_res = try norm_abs(home)
+            if abs_home_res is .Ok(abs_home) {
+                if abs_out == abs_home {
+                    fail app_err(out_dir, "refusing to clean HOME directory")
+                }
+            }
+        }
+    }
+    if is_component_ancestor_or_eq(abs_out, abs_root) {
+        fail app_err(out_dir, "refusing to clean site root or ancestor directory")
+    }
+
+    let protected: Vec<str> = [
+        norm_abs(std.path.join(root, layout.posts_dir))?,
+        norm_abs(std.path.join(root, layout.pages_dir))?,
+        norm_abs(std.path.join(root, "templates"))?,
+        norm_abs(std.path.join(root, "static"))?,
+        norm_abs(std.path.join(root, ".git"))?,
+    ]
+    for prot in protected {
+        if is_component_ancestor_or_eq(abs_out, prot) || is_component_ancestor_or_eq(prot, abs_out) {
+            fail app_err(out_dir, "refusing to clean protected source or .git directory")
+        }
+    }
+
+    let is_external = !is_component_ancestor_or_eq(abs_root, abs_out)
+    if target_exists {
+        let has_cfg = std.sys.Fs.exists(std.path.join(out_dir, "site.toml")) catch { std.sys.IoError { .. } => false }
+        let has_git = std.sys.Fs.exists(std.path.join(out_dir, ".git")) catch { std.sys.IoError { .. } => false }
+        if has_cfg || has_git {
+            fail app_err(out_dir, "refusing to clean directory containing site.toml or .git")
+        }
+        if is_external {
+            let entries = std.sys.Fs.list(out_dir) catch {
+                std.sys.IoError { .. } => fail app_err(out_dir, "failed to inspect external output directory")
+            }
+            if !entries.is_empty() {
+                let has_marker = std.sys.Fs.exists(std.path.join(out_dir, OUTPUT_MARKER)) catch { std.sys.IoError { .. } => false }
+                if !has_marker {
+                    fail app_err(out_dir, "refusing to clean non-empty external directory without .blood-simple-output marker")
+                }
+            }
+        }
+    }
+    is_external
+}
+
+priv fn write_build_output(
+    root: str,
+    layout: blood_simple.core.SiteLayoutConfig,
+    out_dir: str,
+    out_from_cli: bool,
+    clean: bool,
+    output: blood_simple.core.BuildOutput,
+) needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    let is_external = if clean {
+        let ext = validate_safe_clean(root, layout, out_dir, out_from_cli)?
+        let exists = std.sys.Fs.exists(out_dir) catch { std.sys.IoError { .. } => false }
+        if exists {
+            std.sys.Fs.remove_tree(out_dir) catch {
+                std.sys.IoError { .. } => fail app_err(out_dir, "failed to clean output directory")
+            }
+        }
+        ext
+    } else {
+        let abs_root = norm_abs(root)?
+        let abs_out = norm_abs(out_dir)?
+        !is_component_ancestor_or_eq(abs_root, abs_out)
+    }
+
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail app_err(out_dir, "failed to create output directory")
+    }
+    let i: u64 = 0
+    while i < output.files.len() {
+        if output.files.key_view_at(i) is .Some(rel) {
+            if output.files.value_view_at(i) is .Some(bytes) {
+                let dest = std.path.join(out_dir, rel.to_owned())
+                write_file_truncate(dest, bytes.view_of())?
+            }
+        }
+        i += 1
+    }
+    if is_external {
+        let marker_path = std.path.join(out_dir, OUTPUT_MARKER)
+        write_file_truncate(marker_path, "blood-simple\n")?
+    }
+}
