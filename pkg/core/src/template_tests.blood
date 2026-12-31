@@ -1,0 +1,116 @@
+namespace blood_simple.core
+
+test "auto-escapes values and allows explicit raw output" {
+    let store = TemplateStore {
+        overrides: [
+            TplTemplate { name: "t.html", src: "<p>{{ msg }}</p><div>{{ html | raw }}</div>{# ignored #}" },
+        ],
+    }
+    let out = render_template(store, "t.html", [
+        TplField { key: "msg", value: .Str("<b>&\"'</b>") },
+        TplField { key: "html", value: .Str("<em>ok</em>") },
+    ])?
+    assert out == "<p>&lt;b&gt;&amp;&quot;&#39;&lt;/b&gt;</p><div><em>ok</em></div>"
+}
+
+test "supports conditionals negation nested loops shadowing and loop metadata" {
+    let store = TemplateStore {
+        overrides: [
+            TplTemplate {
+                name: "loop.html",
+                src: "{% if !empty %}{% for x in outer %}[{{ loop.index }}/{{ loop.index0 }}:{{ loop.first }}:{{ loop.last }}:{% for x in inner %}{{ x }}{% endfor %}:{{ x }}]{% endfor %}{% else %}none{% endif %}",
+            },
+        ],
+    }
+    let out = render_template(store, "loop.html", [
+        TplField { key: "empty", value: .Bool(false) },
+        TplField { key: "outer", value: .List([.Str("A"), .Str("B")]) },
+        TplField { key: "inner", value: .List([.Int(1), .Int(2)]) },
+    ])?
+    assert out == "[1/0:true:false:12:A][2/1:false:true:12:B]"
+}
+
+test "distinguishes strict struct fields from dynamic extra maps" {
+    let store = TemplateStore {
+        overrides: [
+            TplTemplate { name: "ok.html", src: "{% if post.extra.sub %}{{ post.extra.sub }}{% else %}fallback{% endif %}" },
+            TplTemplate { name: "bad_field.html", src: "{{ post.typo }}" },
+            TplTemplate { name: "unguarded.html", src: "{{ post.extra.missing }}" },
+        ],
+    }
+    let post_obj = TplVal.Obj {
+        fields: [
+            TplField { key: "title", value: .Str("Hi") },
+            TplField {
+                key: "extra",
+                value: extra_to_tpl([
+                    ExtraEntry { key: "tag_line", value: .Str("hello") },
+                    ExtraEntry { key: "items", value: .Array([.Int(1), .Bool(true)]) },
+                ]),
+            },
+        ],
+        dynamic: false,
+    }
+    let ok = render_template(store, "ok.html", [TplField { key: "post", value: post_obj.clone() }])?
+    assert ok == "fallback"
+    assert (try render_template(store, "bad_field.html", [TplField { key: "post", value: post_obj.clone() }])).is_err()
+    assert (try render_template(store, "unguarded.html", [TplField { key: "post", value: post_obj }])).is_err()
+}
+
+test "enforces include cycle detection traversal rejection and step budget" {
+    let cycle_store = TemplateStore {
+        overrides: [
+            TplTemplate { name: "a.html", src: "{% include \"b.html\" %}" },
+            TplTemplate { name: "b.html", src: "{% include \"a.html\" %}" },
+        ],
+    }
+    assert (try render_template(cycle_store, "a.html", [])).is_err()
+
+    let trav_store = TemplateStore {
+        overrides: [
+            TplTemplate { name: "a.html", src: "{% include \"../site.toml\" %}" },
+        ],
+    }
+    assert (try render_template(trav_store, "a.html", [])).is_err()
+
+    assert (try validate_frontmatter_template(TemplateStore { overrides: [] }, "base.html", "p.md", 1)).is_err()
+    assert (try validate_frontmatter_template(TemplateStore { overrides: [] }, "partials/head.html", "p.md", 1)).is_err()
+    assert validate_frontmatter_template(TemplateStore { overrides: [] }, "post.html", "p.md", 1)? == "post.html"
+
+    // DAG include bomb triggers step budget
+    let bomb_store = TemplateStore {
+        overrides: [
+            TplTemplate { name: "l0.html", src: "{% include \"l1.html\" %}{% include \"l1.html\" %}{% include \"l1.html\" %}{% include \"l1.html\" %}" },
+            TplTemplate { name: "l1.html", src: "{% include \"l2.html\" %}{% include \"l2.html\" %}{% include \"l2.html\" %}{% include \"l2.html\" %}" },
+            TplTemplate { name: "l2.html", src: "{% include \"l3.html\" %}{% include \"l3.html\" %}{% include \"l3.html\" %}{% include \"l3.html\" %}" },
+            TplTemplate { name: "l3.html", src: "{% include \"l4.html\" %}{% include \"l4.html\" %}{% include \"l4.html\" %}{% include \"l4.html\" %}" },
+            TplTemplate { name: "l4.html", src: "xxxx" },
+        ],
+    }
+    let bres = try render_template_with_budget(bomb_store, "l0.html", [], 200, MAX_TPL_OUTPUT_BYTES)
+    match bres {
+        .Err(e) => assert e.kind == .BudgetExceeded,
+        .Ok(_) => assert false,
+    }
+    let ores = try render_template_with_budget(bomb_store, "l0.html", [], MAX_TPL_STEPS, 64)
+    match ores {
+        .Err(e) => assert e.kind == .BudgetExceeded,
+        .Ok(_) => assert false,
+    }
+}
+
+test "builtin default templates contain zero script tags and zero inline styles" {
+    let names = ["base.html", "home.html", "post.html", "page.html", "tags.html", "tag.html", "series.html", "404.html", "partials/head.html", "partials/header.html", "partials/footer.html"]
+    for n in names {
+        let .Some(src) = builtin_template(n) else { assert false }
+        let lw = std.text.ascii_lower_str(src)
+        assert !lw.contains("<script")
+        assert !lw.contains("style=")
+    }
+    assert starter_tokens_css().contains("--tok-kw:")
+    assert starter_style_css().contains("var(--bg)")
+    assert starter_site_toml().contains("base_url")
+    assert starter_about_md().contains("+++")
+    assert starter_hello_post_md("2026-01-15").contains("date = 2026-01-15")
+    assert starter_head_html().contains("<!--")
+}

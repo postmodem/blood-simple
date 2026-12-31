@@ -1,0 +1,303 @@
+namespace blood_simple.core
+
+priv fn builtin_template(name: str) -> Option<str> {
+    if name == "base.html" {
+        .Some(DEFAULT_BASE_HTML)
+    } else if name == "home.html" {
+        .Some(DEFAULT_HOME_HTML)
+    } else if name == "post.html" {
+        .Some(DEFAULT_POST_HTML)
+    } else if name == "page.html" {
+        .Some(DEFAULT_PAGE_HTML)
+    } else if name == "tags.html" {
+        .Some(DEFAULT_TAGS_HTML)
+    } else if name == "tag.html" {
+        .Some(DEFAULT_TAG_HTML)
+    } else if name == "series.html" {
+        .Some(DEFAULT_SERIES_HTML)
+    } else if name == "404.html" {
+        .Some(DEFAULT_404_HTML)
+    } else if name == "partials/head.html" {
+        .Some("")
+    } else if name == "partials/header.html" {
+        .Some(DEFAULT_HEADER_HTML)
+    } else if name == "partials/footer.html" {
+        .Some(DEFAULT_FOOTER_HTML)
+    } else {
+        .None
+    }
+}
+
+priv const DEFAULT_BASE_HTML: str = r#"<!DOCTYPE html>
+<html lang="{{ site.language }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }}</title>
+{% if page_description %}  <meta name="description" content="{{ page_description }}">
+{% endif %}{% if canonical_url %}  <link rel="canonical" href="{{ canonical_url }}">
+{% endif %}  <meta property="og:title" content="{{ page_title }}">
+  <meta property="og:type" content="{{ og_type }}">
+{% if page_description %}  <meta property="og:description" content="{{ page_description }}">
+{% endif %}{% if site.has_atom %}  <link rel="alternate" type="application/atom+xml" title="{{ site.title }} (Atom)" href="{{ site.base_url }}/atom.xml">
+{% endif %}{% if site.has_rss %}  <link rel="alternate" type="application/rss+xml" title="{{ site.title }} (RSS)" href="{{ site.base_url }}/rss.xml">
+{% endif %}  <link rel="stylesheet" href="{{ site.base_path }}/tokens.css">
+  <link rel="stylesheet" href="{{ site.base_path }}/style.css">
+{% include "partials/head.html" %}</head>
+<body class="{{ body_class }}">
+{% include "partials/header.html" %}
+  <main class="site-main">
+{{ content | raw }}
+  </main>
+{% include "partials/footer.html" %}
+</body>
+</html>
+"#
+
+priv const DEFAULT_HEADER_HTML: str = r#"  <header class="site-header">
+    <a class="site-title" href="{{ site.base_path }}/">{{ site.title }}</a>
+{% if site.nav %}    <nav class="site-nav" aria-label="Primary">
+      <ul>
+{% for item in site.nav %}        <li><a href="{{ item.href }}">{{ item.label }}</a></li>
+{% endfor %}      </ul>
+    </nav>
+{% endif %}  </header>
+"#
+
+priv const DEFAULT_FOOTER_HTML: str = r#"  <footer class="site-footer">
+    <p>{{ site.title }}{% if site.author %} — {{ site.author }}{% endif %}</p>
+{% if site.has_atom %}    <a href="{{ site.base_path }}/atom.xml">Atom</a>
+{% endif %}{% if site.has_rss %}    <a href="{{ site.base_path }}/rss.xml">RSS</a>
+{% endif %}  </footer>
+"#
+
+priv const DEFAULT_HOME_HTML: str = r#"<section class="home">
+{% if site.description %}  <p class="site-description">{{ site.description }}</p>
+{% endif %}{% if posts %}  <ol class="post-list">
+{% for post in posts %}    <li class="post-list-item">
+      <article>
+        <time datetime="{{ post.date_rfc3339 }}">{{ post.date }}</time>
+        <h2><a href="{{ post.url }}">{{ post.title }}</a></h2>
+{% if post.summary %}        <p class="post-summary">{{ post.summary }}</p>
+{% endif %}      </article>
+    </li>
+{% endfor %}  </ol>
+{% else %}  <p class="empty-state">No posts yet.</p>
+{% endif %}</section>
+"#
+
+priv const DEFAULT_POST_HTML: str = r##"<article class="post">
+  <header class="post-header">
+    <h1>{{ post.title }}</h1>
+    <p class="post-meta">
+      <time datetime="{{ post.date_rfc3339 }}">{{ post.date }}</time>
+{% if post.updated %}      <span class="post-updated">Updated <time datetime="{{ post.updated_rfc3339 }}">{{ post.updated }}</time></span>
+{% endif %}      <span class="post-reading-time">{{ post.reading_minutes }} min read</span>
+    </p>
+{% if post.tags %}    <ul class="tag-list">
+{% for tag in post.tags %}      <li><a href="{{ tag.url }}">#{{ tag.name }}</a></li>
+{% endfor %}    </ul>
+{% endif %}  </header>
+{% if post.series %}  <aside class="series-box">
+    <p>Part {{ post.series.index }} of {{ post.series.total }} in <a href="{{ post.series.url }}">{{ post.series.name }}</a></p>
+    <ol>
+{% for item in post.series.posts %}      <li><a href="{{ item.url }}">{{ item.title }}</a></li>
+{% endfor %}    </ol>
+  </aside>
+{% endif %}{% if post.has_toc %}  <nav class="toc" aria-label="Table of contents">
+    <ul>
+{% for entry in post.toc %}      <li class="toc-level-{{ entry.level }}"><a href="#{{ entry.id }}">{{ entry.text }}</a></li>
+{% endfor %}    </ul>
+  </nav>
+{% endif %}  <div class="post-body">
+{{ post.content_html | raw }}
+  </div>
+  <nav class="post-nav" aria-label="Post navigation">
+{% if post.prev_post %}    <a class="post-prev" href="{{ post.prev_post.url }}">&larr; {{ post.prev_post.title }}</a>
+{% endif %}{% if post.next_post %}    <a class="post-next" href="{{ post.next_post.url }}">{{ post.next_post.title }} &rarr;</a>
+{% endif %}  </nav>
+</article>
+"##
+
+priv const DEFAULT_PAGE_HTML: str = r#"<article class="page">
+  <header class="page-header">
+    <h1>{{ page.title }}</h1>
+  </header>
+  <div class="page-body">
+{{ page.content_html | raw }}
+  </div>
+</article>
+"#
+
+priv const DEFAULT_TAGS_HTML: str = r#"<section class="tags-index">
+  <h1>Tags</h1>
+{% if tags %}  <ul class="tag-list">
+{% for tag in tags %}    <li><a href="{{ tag.url }}">#{{ tag.name }}</a> <span class="tag-count">({{ tag.count }})</span></li>
+{% endfor %}  </ul>
+{% else %}  <p class="empty-state">No tags yet.</p>
+{% endif %}</section>
+"#
+
+priv const DEFAULT_TAG_HTML: str = r#"<section class="tag-archive">
+  <h1>#{{ tag.name }}</h1>
+  <ol class="post-list">
+{% for post in posts %}    <li class="post-list-item">
+      <time datetime="{{ post.date_rfc3339 }}">{{ post.date }}</time>
+      <a href="{{ post.url }}">{{ post.title }}</a>
+    </li>
+{% endfor %}  </ol>
+</section>
+"#
+
+priv const DEFAULT_SERIES_HTML: str = r#"<section class="series-archive">
+  <h1>{{ series.name }}</h1>
+  <ol class="post-list">
+{% for post in posts %}    <li class="post-list-item">
+      <time datetime="{{ post.date_rfc3339 }}">{{ post.date }}</time>
+      <a href="{{ post.url }}">{{ post.title }}</a>
+    </li>
+{% endfor %}  </ol>
+</section>
+"#
+
+priv const DEFAULT_404_HTML: str = r#"<section class="not-found">
+  <h1>Not Found</h1>
+  <p>The requested page does not exist.</p>
+  <p><a href="{{ site.base_path }}/">Return home</a></p>
+</section>
+"#
+
+pub fn starter_site_toml() -> str {
+    r#"title = "My Blog"
+description = "Notes and technical writing."
+base_url = "https://example.com"
+language = "en"
+author = ""
+
+[[nav]]
+label = "Posts"
+href = "/"
+
+[[nav]]
+label = "Tags"
+href = "/tags/"
+
+[[nav]]
+label = "About"
+href = "/about/"
+"#
+}
+
+pub fn starter_hello_post_md(date_ymd: str) -> str {
+    "+++\ntitle = \"Hello World\"\ndate = ${date_ymd}\nsummary = \"First post generated by blood-simple.\"\ntags = [\"intro\"]\n+++\n\nWelcome to **blood-simple**.\n\n```blood\npub fn main() -> u8 {\n    0\n}\n```\n"
+}
+
+pub fn starter_about_md() -> str {
+    r#"+++
+title = "About"
+summary = "About this site."
++++
+
+Built with `blood-simple`.
+"#
+}
+
+pub fn starter_head_html() -> str {
+    "<!-- Custom head tags, fonts, or stylesheets go here. -->\n"
+}
+
+pub fn starter_tokens_css() -> str {
+    r#":root {
+  --bg: #fafafa;
+  --surface: #f2f2f2;
+  --fg: #141414;
+  --fg-muted: #595959;
+  --border: #d9d9d9;
+  --accent: #0f4c81;
+  --font-sans: system-ui, -apple-system, sans-serif;
+  --font-serif: Georgia, serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --measure: 68ch;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 1rem;
+  --space-4: 1.5rem;
+  --space-5: 2.5rem;
+  --radius-1: 2px;
+  --radius-2: 4px;
+  --tok-kw: #0f4c81;
+  --tok-ty: #5c3c92;
+  --tok-fn: #1f5c4a;
+  --tok-str: #8a3b12;
+  --tok-num: #7a4b00;
+  --tok-cmt: #6b6b6b;
+  --tok-op: #333333;
+  --tok-punc: #595959;
+  --tok-attr: #7d2f5d;
+  --tok-key: #1f4e5f;
+  --tok-add: #1d6b3b;
+  --tok-del: #992525;
+}
+"#
+}
+
+pub fn starter_style_css() -> str {
+    r#"*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: var(--space-4);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  line-height: 1.6;
+}
+.site-header, .site-main, .site-footer {
+  max-width: var(--measure);
+  margin: 0 auto;
+}
+.site-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: var(--space-5);
+}
+.site-title { font-weight: 700; text-decoration: none; color: var(--fg); }
+.site-nav ul { display: flex; gap: var(--space-3); list-style: none; margin: 0; padding: 0; }
+.site-footer {
+  margin-top: var(--space-5);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+  color: var(--fg-muted);
+  display: flex;
+  gap: var(--space-3);
+  font-size: 0.9rem;
+}
+a { color: var(--accent); }
+pre.code-block {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-2);
+  padding: var(--space-3);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+}
+code { font-family: var(--font-mono); }
+.tok-kw { color: var(--tok-kw); }
+.tok-ty { color: var(--tok-ty); }
+.tok-fn { color: var(--tok-fn); }
+.tok-str { color: var(--tok-str); }
+.tok-num { color: var(--tok-num); }
+.tok-cmt { color: var(--tok-cmt); font-style: italic; }
+.tok-op { color: var(--tok-op); }
+.tok-punc { color: var(--tok-punc); }
+.tok-attr { color: var(--tok-attr); }
+.tok-key { color: var(--tok-key); }
+.tok-add { color: var(--tok-add); }
+.tok-del { color: var(--tok-del); }
+"#
+}
